@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <limits>
+
+#include "api/tensor.h"
 
 #include "model/vae/audio_geometry.hpp"
 
@@ -93,6 +98,40 @@ namespace sd::api {
         request.fields["high_model"] = high;
     }
 
+    static const char* private_path(const char* name) {
+        const char* path = std::getenv(name);
+        return path && *path ? path : nullptr;
+    }
+
+    static void bind_replay(GenerationTemplate& request, const char* path) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        if (!file)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "cannot open video latent replay file");
+        const auto length = file.tellg();
+        file.seekg(0);
+        int32_t header[8];
+        if (!file.read(reinterpret_cast<char*>(header), sizeof(header)) ||
+            header[0] != 5 || header[1] != 0 || header[2] != 0)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid video latent replay header");
+        std::vector<int64_t> shape;
+        size_t count = 1;
+        for (int i = 3; i < 8; ++i) {
+            if (header[i] <= 0 || count > std::numeric_limits<size_t>::max() / size_t(header[i]))
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid video latent replay shape");
+            count *= size_t(header[i]);
+            shape.push_back(header[i]);
+        }
+        if (shape[3] != request.definition.geometry.latent_channels)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "video latent replay channel count does not match model");
+        if (count > (std::numeric_limits<size_t>::max() - sizeof(header)) / sizeof(float) ||
+            length < 0 || uint64_t(length) != sizeof(header) + count * sizeof(float))
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid video latent replay size");
+        auto tensor = TensorRef::adopt(new sd_tensor_t(SD_TENSOR_F32, std::move(shape)));
+        if (!file.read(static_cast<char*>(tensor.get()->mutable_data()), tensor->bytes))
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "truncated video latent replay");
+        bind_tensor(request.program, "replay_latent", tensor.get());
+    }
+
     void prepare_video_program(GenerationTemplate& request) {
         const auto version   = request.definition.version;
         const auto& settings = request.context.model.config.context;
@@ -111,6 +150,15 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "Wan2.2 S2V does not support an end image");
         const bool image_condition = !vace && !s2v && request.context.model.wan_image_condition;
         request.flags              = {{"first", first}, {"last", last}, {"conditioned", first || last}, {"vace", vace}, {"vace_reference", vace && first}, {"s2v_reference", s2v && first}, {"driving_audio", false}, {"image_condition", image_condition}, {"vision", image_condition && request.context.model.wan_vision_condition}, {"end_vision", request.context.model.wan_end_vision}, {"frozen", frozen}, {"hunyuan", sd_version_is_hunyuan_video(version) && (first || last)}, {"controls", false}, {"dual", false}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+        const char* replay = private_path("SD_VIDEO_LATENT_REPLAY_FILE");
+        const char* latent_only = private_path("SD_WAN_LATENT_ONLY_FILE");
+        if (latent_only && !replay && version != VERSION_WAN2_2_TI2V)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "SD_WAN_LATENT_ONLY_FILE requires Wan 2.2 TI2V");
+        request.flags["replay"] = replay != nullptr;
+        request.flags["latent_only"] = latent_only && !replay;
+        request.flags["export_latent"] = private_path("SD_VIDEO_LATENT_EXPORT_FILE") != nullptr;
+        if (replay)
+            bind_replay(request, replay);
         request.fields["entry"]    = ltx ? "video_ltx" : h3 ? "video_h3"
                                                             : "video_wan";
         if (image_condition || request.flags.at("hunyuan").get<bool>())

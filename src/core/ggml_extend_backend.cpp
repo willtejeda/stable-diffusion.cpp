@@ -1,5 +1,6 @@
 #include "core/ggml_extend_backend.h"
 #include "core/ggml_extensions.h"
+#include "core/tensor_split.h"
 
 #include <algorithm>
 #include <cctype>
@@ -962,7 +963,10 @@ SDBackendManager::~SDBackendManager() {
 }
 
 void SDBackendManager::reset() {
+    tensor_split_cards_.clear();  // borrowed from the meta backends freed next
+    tensor_split_ready_ = false;
     backends_.clear();
+    tensor_split_contexts_.clear();
     runtime_assignment_    = {};
     params_assignment_     = {};
     split_mode_assignment_ = {};
@@ -985,6 +989,11 @@ static std::string primary_device_name(const std::string& value) {
 }
 
 ggml_backend_t SDBackendManager::runtime_backend(SDBackendModule module) {
+    const auto mode = split_mode(module);
+    if ((mode == SDSplitMode::TENSOR || mode == SDSplitMode::SEQUENCE) &&
+        split_device_list(runtime_assignment_.get(module)).size() >= 2) {
+        return tensor_split_backend(module);
+    }
     return init_cached_backend(primary_device_name(runtime_assignment_.get(module)));
 }
 
@@ -997,7 +1006,99 @@ ggml_backend_t SDBackendManager::existing_backend(ggml_backend_dev_t device) con
     return nullptr;
 }
 
+// A named device without creating a backend for it (init_named_backend's lookup).
+static ggml_backend_dev_t resolve_named_device(const std::string& name) {
+    ggml_backend_load_all_once();
+    if (trim_copy(name).empty() || is_default_backend_token(name)) {
+        return nullptr;
+    }
+    if (ggml_backend_dev_t dev = resolve_device_by_name(name)) {
+        return dev;
+    }
+    if (ggml_backend_dev_t dev = resolve_first_device_by_registry_name(name)) {
+        return dev;
+    }
+    std::string resolved = sd_backend_resolve_name(name);
+    if (ggml_backend_dev_t dev = resolve_device_by_name(resolved)) {
+        return dev;
+    }
+    return resolve_first_device_by_registry_name(resolved);
+}
+
+// Create every tensor-split module's meta backend before any other backend, so the GPUs it spans get no second
+// backend (and no second CUDA memory pool) from init_cached_backend.
+void SDBackendManager::ensure_tensor_split_backends() {
+    if (tensor_split_ready_) {
+        return;
+    }
+    tensor_split_ready_ = true;
+    for (SDBackendModule module : {SDBackendModule::DIFFUSION, SDBackendModule::TE, SDBackendModule::CLIP_VISION,
+                                   SDBackendModule::VAE, SDBackendModule::CONTROL_NET, SDBackendModule::PHOTOMAKER,
+                                   SDBackendModule::UPSCALER, SDBackendModule::DETECTOR,
+                                   SDBackendModule::AUDIO_ENCODER}) {
+        tensor_split_backend(module);
+    }
+}
+
+// The module's meta backend when its split mode is tensor and it names two or more GPUs ("diffusion=cuda0&cuda1"),
+// else nullptr. Weights placed on it are split by core/tensor_split.cpp's rules; its device list is cached.
+ggml_backend_t SDBackendManager::tensor_split_backend(SDBackendModule module) {
+    const SDSplitMode mode = split_mode(module);
+    if (mode != SDSplitMode::TENSOR && mode != SDSplitMode::SEQUENCE) {
+        return nullptr;
+    }
+    const std::vector<std::string> names = split_device_list(runtime_assignment_.get(module));
+    if (names.size() < 2) {
+        return nullptr;
+    }
+    std::string key = mode == SDSplitMode::SEQUENCE ? "meta-seq:" : "meta:";
+    std::vector<ggml_backend_dev_t> devices;
+    for (const std::string& name : names) {
+        ggml_backend_dev_t device = resolve_named_device(name);
+        if (device == nullptr || ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+            LOG_ERROR("tensor split: '%s' is not a GPU", name.c_str());
+            return nullptr;
+        }
+        if (std::find(devices.begin(), devices.end(), device) != devices.end()) {
+            continue;
+        }
+        devices.push_back(device);
+        key += lower_copy(ggml_backend_dev_name(device)) + ",";
+    }
+    if (devices.size() < 2) {
+        return nullptr;
+    }
+    auto it = backends_.find(key);
+    if (it != backends_.end()) {
+        return it->second.get();
+    }
+    auto ctx               = std::make_unique<SDTensorSplitContext>();
+    ctx->sequence          = mode == SDSplitMode::SEQUENCE;
+    ggml_backend_t backend = sd_tensor_split_backend_init(devices, ctx.get());
+    if (backend == nullptr) {
+        LOG_ERROR("tensor split: could not create a meta device over %s", key.c_str());
+        return nullptr;
+    }
+    LOG_INFO("%s module: %s split over %zu GPUs (%s)",
+             sd_backend_module_name(module),
+             ctx->sequence ? "sequence" : "tensor",
+             devices.size(),
+             key.c_str() + key.find(':') + 1);
+    tensor_split_contexts_.emplace(key, std::move(ctx));
+    backends_.emplace(key, SDBackendHandle(backend));
+    for (ggml_backend_t card : sd_tensor_split_card_backends(backend)) {
+        sd_ggml_register_extensions(card);  // per device: the cards run the fused ops of every module
+        tensor_split_cards_.emplace(ggml_backend_get_device(card), card);
+    }
+    return backend;
+}
 std::vector<ggml_backend_t> SDBackendManager::runtime_backends(SDBackendModule module) {
+    const auto mode = split_mode(module);
+    if ((mode == SDSplitMode::TENSOR || mode == SDSplitMode::SEQUENCE) &&
+        split_device_list(runtime_assignment_.get(module)).size() >= 2) {
+        ggml_backend_t split = tensor_split_backend(module);
+        return split ? std::vector<ggml_backend_t>{split} : std::vector<ggml_backend_t>{};
+    }
     std::vector<ggml_backend_t> backends;
     for (const std::string& name : split_device_list(runtime_assignment_.get(module))) {
         ggml_backend_t backend = init_cached_backend(name);
@@ -1084,8 +1185,17 @@ bool SDBackendManager::init(const char* backend_spec,
 }
 
 SDSplitMode SDBackendManager::split_mode(SDBackendModule module) const {
-    return lower_copy(trim_copy(split_mode_assignment_.get(module))) == "row" ? SDSplitMode::ROW
-                                                                              : SDSplitMode::LAYER;
+    const std::string mode = lower_copy(trim_copy(split_mode_assignment_.get(module)));
+    if (mode == "row") {
+        return SDSplitMode::ROW;
+    }
+    if (mode == "tensor") {
+        return SDSplitMode::TENSOR;
+    }
+    if (mode == "seq" || mode == "sequence") {
+        return SDSplitMode::SEQUENCE;
+    }
+    return SDSplitMode::LAYER;
 }
 
 ggml_backend_buffer_type_t SDBackendManager::split_buffer_type(ggml_backend_t backend,
@@ -1178,11 +1288,12 @@ bool SDBackendManager::validate(std::string* error) const {
     };
     auto validate_split_mode_name = [&](const std::string& name) -> bool {
         const std::string lower = lower_copy(trim_copy(name));
-        if (lower.empty() || lower == "layer" || lower == "row") {
+        if (lower.empty() || lower == "layer" || lower == "row" || lower == "tensor" || lower == "seq" ||
+            lower == "sequence") {
             return true;
         }
         if (error != nullptr) {
-            *error = "invalid split mode '" + name + "' (expected layer or row)";
+            *error = "invalid split mode '" + name + "' (expected layer, row, tensor or seq)";
         }
         return false;
     };
@@ -1211,6 +1322,15 @@ bool SDBackendManager::validate(std::string* error) const {
 }
 
 ggml_backend_t SDBackendManager::init_cached_backend(const std::string& name) {
+    ensure_tensor_split_backends();
+    if (!tensor_split_cards_.empty()) {
+        if (ggml_backend_dev_t dev = resolve_named_device(name)) {
+            auto card = tensor_split_cards_.find(dev);
+            if (card != tensor_split_cards_.end()) {
+                return card->second;
+            }
+        }
+    }
     auto& backends         = shared_backends_ ? *shared_backends_ : backends_;
     std::string resolved   = sd_backend_resolve_name(name);
     std::string key        = lower_copy(resolved);

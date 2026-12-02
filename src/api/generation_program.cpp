@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "conditioning/prompt_input.h"
 #include "core/image_geometry.h"
@@ -270,6 +271,7 @@ namespace sd::api {
             guidance_options["schedule"] = guidance_schedule;
         if (use_apg)
             guidance_options.update({{"eta", apg.eta}, {"momentum", apg.momentum}, {"norm_threshold", apg.norm_threshold}, {"norm_threshold_smoothing", apg.norm_threshold_smoothing}});
+        const char* final_tae = std::getenv("SD_TAE_FINAL_DECODE");
         std::map<std::string, std::string> fields{{"patched_model", patches.model},
                                                   {"patched_text", patches.text},
                                                   {"references", ""},
@@ -290,6 +292,7 @@ namespace sd::api {
                                                   {"sample_options", sample_options},
                                                   {"sample_core", sample_options},
                                                   {"result_latent", "latent"},
+                                                  {"final_decoder", !components.tae && final_tae && std::atoi(final_tae) ? preview_decoder : "vae"},
                                                   {"output_audio_shape", "audio_shape"},
                                                   {"output_video_frames", "tensor::shape(video_base)[2]"},
                                                   {"to_vae", to_vae},

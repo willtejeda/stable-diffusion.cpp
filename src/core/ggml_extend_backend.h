@@ -11,6 +11,7 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 #include "stable-diffusion.h"
+#include "core/tensor_split.h"
 
 enum class SDBackendModule {
     DIFFUSION,
@@ -44,6 +45,8 @@ using SDBackendPool   = std::unordered_map<std::string, SDBackendHandle>;
 enum class SDSplitMode {
     LAYER,
     ROW,
+    TENSOR,  // ggml meta device: every split weight shared by all the module's GPUs (core/tensor_split.h)
+    SEQUENCE,  // ggml meta device: weights whole on every GPU, the tokens split between them (core/tensor_split.h)
 };
 
 class SDBackendManager {
@@ -51,8 +54,13 @@ private:
     SDBackendAssignment runtime_assignment_;
     SDBackendAssignment params_assignment_;
     SDBackendAssignment split_mode_assignment_;
+    std::unordered_map<std::string, std::unique_ptr<SDTensorSplitContext>> tensor_split_contexts_;
     SDBackendPool backends_;
     std::shared_ptr<SDBackendPool> shared_backends_;
+    std::unordered_map<ggml_backend_dev_t, ggml_backend_t> tensor_split_cards_;
+    bool tensor_split_ready_ = false;
+    ggml_backend_t tensor_split_backend(SDBackendModule module);
+    void ensure_tensor_split_backends();
 
 public:
     SDBackendManager() = default;

@@ -555,7 +555,7 @@ namespace sd {
         const auto& cached_plan = resolve_graph_cut_plan(graph);
         auto manager            = manager_;
         const bool can_segment  = !is_multi_device() && !sd_backend_is_cpu(session_.backend_) &&
-                                  session_.segmented_compute_ &&
+                                  !sd_backend_is_tensor_split(session_.backend_) && session_.segmented_compute_ &&
                                   cached_plan.valid && cached_plan.has_cuts && cached_plan.segments.size() > 1;
         // An empty workspace request is a lower bound on the full graph's memory demand.
         bool segmented = can_segment && !fits(memory_requests({{session_.backend_, 0}}, 0), params, DeviceMemoryCheck::Reclaimable);

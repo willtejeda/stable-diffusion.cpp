@@ -21,6 +21,25 @@ namespace sd::api {
         const auto name    = "reference_" + std::to_string(index);
         bind_tensor(request.program, name, tensor);
         int width = int(sd_tensor_dim(tensor, 1)), height = int(sd_tensor_dim(tensor, 2));
+        if (request.image.ref_max_side > 0) {
+            const int alignment = version == VERSION_QWEN_IMAGE_2_1 || sd_version_is_minimax_h3_image(version) ? 32 : 16;
+            const int cap = request.image.ref_max_side / alignment * alignment;
+            if (!cap)
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "ref_max_side is below the model's reference image alignment");
+            const auto pixels = name + "_pixels";
+            const auto longest = std::max(width, height);
+            const int scaled_w = longest <= cap ? width : std::max(1, int((int64_t(width) * cap + longest / 2) / longest));
+            const int scaled_h = longest <= cap ? height : std::max(1, int((int64_t(height) * cap + longest / 2) / longest));
+            const auto extra_w = (alignment - scaled_w % alignment) % alignment;
+            const auto extra_h = (alignment - scaled_h % alignment) % alignment;
+            request.fields["references"] += request.render("image_reference", {
+                {"name", name}, {"channels", request.definition.geometry.image_channels},
+                {"capped", true}, {"rescale", longest > cap}, {"width", scaled_w}, {"height", scaled_h},
+                {"extra_w", extra_w}, {"extra_h", extra_h}, {"pad_w", extra_w > 0}, {"pad_h", extra_h > 0},
+                {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)},
+            });
+            return pixels;
+        }
         const int target_width = request.values.at("width"), target_height = request.values.at("height");
         const int factor = sd_version_is_qwen_image(version) ? 32 : 16;
         if (version == VERSION_P_H3_IMAGE || version == VERSION_MINIMAX_H3_IMAGE) {
@@ -50,7 +69,7 @@ namespace sd::api {
         const auto scale         = std::max(double(width) / sd_tensor_dim(tensor, 1), double(height) / sd_tensor_dim(tensor, 2));
         const auto resize_width  = int(std::ceil(sd_tensor_dim(tensor, 1) * scale));
         const auto resize_height = int(std::ceil(sd_tensor_dim(tensor, 2) * scale));
-        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(sd_version_is_minimax_h3_image(version) ? "lanczos" : "bilinear")}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
+        request.fields["references"] += request.render("image_reference", {{"name", name}, {"channels", request.definition.geometry.image_channels}, {"capped", false}, {"width", width}, {"height", height}, {"center_crop", version == VERSION_FIBO2}, {"resize_width", resize_width}, {"resize_height", resize_height}, {"crop_x", (resize_width - width) / 2}, {"crop_y", (resize_height - height) / 2}, {"mode", literal(sd_version_is_minimax_h3_image(version) ? "lanczos" : "bilinear")}, {"encode", encode}, {"augment", version == VERSION_MINIMAX_H3_IMAGE}, {"latent", "reference_latent_" + std::to_string(index)}});
         return pixels;
     }
 
@@ -86,7 +105,7 @@ namespace sd::api {
             const auto latent = "reference_latent_" + std::to_string(i);
             if (encode)
                 latents += (latents.empty() ? "" : ", ") + latent;
-            const auto prompt_image = version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FIBO2 || sd_version_is_llada_image(version) ? image : "reference_" + std::to_string(i) + "_original";
+            const auto prompt_image = request.image.ref_max_side > 0 || version == VERSION_QWEN_IMAGE_2_1 || version == VERSION_FIBO2 || sd_version_is_llada_image(version) ? image : "reference_" + std::to_string(i) + "_original";
             pixels += (pixels.empty() ? "" : ", ") + prompt_image;
         }
         if (sd_version_is_minimax_h3_image(version)) {

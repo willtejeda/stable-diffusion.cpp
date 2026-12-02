@@ -12,6 +12,7 @@
 #include <unordered_set>
 
 #include "core/ggml_extend_backend.h"
+#include "core/tensor_split.h"
 #include "core/util.h"
 #include "model/adapter/lora.hpp"
 #include "model/adapter/lora_merge.h"
@@ -1530,10 +1531,37 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
             max_size = MAX_RESIDENCY_BLOCK_BYTES;
         }
 
+        // A tensor-split (meta) buffer type places each tensor's slices on every card itself: give it the tensors,
+        // not a size. Sizes here are whole tensors, so the plain path would reserve the full model on every card.
+        const bool tensor_split = sd_buft_is_tensor_split(params_buft);
+
         auto alloc_chunk = [&](const std::vector<TensorState*>& chunk, size_t chunk_size) -> bool {
             if (chunk.empty() || chunk_size == 0) {
                 return true;
             }
+
+#ifndef SD_USE_UPSTREAM_GGML
+            if (tensor_split) {
+                std::vector<ggml_tensor*> tensors;
+                tensors.reserve(chunk.size());
+                for (TensorState* state : chunk) {
+                    tensors.push_back(state->tensor);
+                }
+                ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n(params_buft, tensors.data(), (int)tensors.size());
+                if (buffer == nullptr) {
+                    LOG_ERROR("model manager alloc tensor-split params buffer failed (%zu tensors)", tensors.size());
+                    return false;
+                }
+                ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                auto block              = std::make_unique<ParamsStorageBlock>();
+                block->buffer           = buffer;
+                block->states           = chunk;
+                ParamsStorageBlock* raw = block.get();
+                params_storage_blocks_.push_back(std::move(block));
+                created_storage_blocks.push_back(raw);
+                return true;
+            }
+#endif
 
             std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> cached_buffer(nullptr, ggml_backend_buffer_free);
             if (!ggml_backend_buft_is_host(params_buft)) {
@@ -2015,9 +2043,17 @@ size_t ModelManager::other_runtime_resident_bytes(uintptr_t owner_id,
     }
     size_t total_size = 0;
     for (const auto& entry : runtime_residencies_) {
-        if (entry.first.first == owner_id || entry.second.compute_backend == nullptr ||
-            ggml_backend_get_device(entry.second.compute_backend) != compute_device) {
+        if (entry.first.first == owner_id || entry.second.compute_backend == nullptr) {
             continue;
+        }
+        const auto other = entry.second.compute_backend;
+        if (ggml_backend_get_device(other) != compute_device) {
+            const auto devices = split_buffer_devices_.find(ggml_backend_get_default_buffer_type(other));
+            if (devices == split_buffer_devices_.end() || std::none_of(devices->second.begin(), devices->second.end(), [&](const auto& entry) {
+                    return ggml_backend_get_device(entry.first) == compute_device;
+                })) {
+                continue;
+            }
         }
         total_size = entry.second.resident_bytes > SIZE_MAX - total_size
                          ? SIZE_MAX
@@ -2197,7 +2233,17 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
             primary_limit = primary_limit == 0 ? primary->second : std::min(primary_limit, primary->second);
         devices.erase(primary);
     }
-    snapshot(request.compute_backend, primary_limit);
+    if (sd_backend_is_tensor_split(request.compute_backend)) {
+        // Meta allocates the full arena on every constituent GPU. Each card has
+        // its own free bytes and may hold independently reclaimable weights.
+        for (auto card : sd_tensor_split_card_backends(request.compute_backend)) {
+            auto [it, inserted] = devices.emplace(card, primary_limit);
+            if (!inserted && primary_limit > 0)
+                it->second = it->second == 0 ? primary_limit : std::min(it->second, primary_limit);
+        }
+    } else {
+        snapshot(request.compute_backend, primary_limit);
+    }
     for (const auto& [backend, limit] : devices)
         snapshot(backend, limit);
 

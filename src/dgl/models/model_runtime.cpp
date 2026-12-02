@@ -9,6 +9,7 @@
 #include "core/ggml_tensor_utils.h"
 #include "core/layer_split_partition.h"
 #include "core/probe/backend_probe.h"
+#include "core/tensor_split.h"
 #include "core/util.h"
 #include "dgl/models/component_sources.h"
 #include "dgl/models/control.h"
@@ -150,10 +151,17 @@ namespace sd::dgl::models {
                      sd_backend_module_name(module),
                      sd::layer_split_backend_device_display_name(module_backends[0]).c_str());
         }
+        auto backend = backend_for();
+        if (sd_backend_is_tensor_split(backend)) {
+            std::vector<std::pair<ggml_backend_t, size_t>> cards;
+            for (auto card : sd_tensor_split_card_backends(backend))
+                cards.emplace_back(card, 0);
+            model_.model_weights->set_split_buffer_type(backend, ggml_backend_get_default_buffer_type(backend), cards);
+        }
         return model_.model_weights->register_param_tensors(component,
                                                             std::move(group_tensors),
                                                             residency_mode,
-                                                            backend_for(),
+                                                            backend,
                                                             params_backend_for(),
                                                             params_mem_size,
                                                             false,

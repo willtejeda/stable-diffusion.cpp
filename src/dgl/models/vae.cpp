@@ -180,6 +180,7 @@ namespace sd::dgl::models {
     }
 
     sd::Tensor<float> VAE::decode_vae_latents(const sd::Tensor<float>& latents, bool decode_video) {
+        const auto decode_start = ggml_time_ms();
         report_run_progress("vae_decode");
         first_stage_model->clear_device_memory_error();
         auto tiling_params                = first_stage_model->resolve_tiling_params(vae_tiling_params);
@@ -199,6 +200,8 @@ namespace sd::dgl::models {
                 decoded = decoded.squeeze(2);
             }
             if (!decoded.empty()) {
+                if (decode_video)
+                    LOG_INFO("decode_first_stage completed, taking %.2fs", (ggml_time_ms() - decode_start) / 1000.0);
                 return decoded;
             }
             if (!sd::backend_fit::prepare_vae_decode_retry_tiling(tiling_params, prefer_temporal_tiling,

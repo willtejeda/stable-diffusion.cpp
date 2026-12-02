@@ -214,6 +214,8 @@ namespace LTXV {
         int64_t heads;
         int64_t dim_head;
         bool rope_interleaved;
+        bool tensor_split_heads = false;
+        bool seq_gather_kv = false;
 
         CrossAttention(int64_t query_dim,
                        int64_t context_dim,
@@ -264,6 +266,27 @@ namespace LTXV {
                 }
                 q = apply_hidden_rope(ctx, q, pe, heads, dim_head, rope_interleaved);
                 k = apply_hidden_rope(ctx, k, k_pe, heads, dim_head, rope_interleaved);
+            }
+            if (seq_gather_kv && sd_backend_is_sequence_split(ctx->backend)) {
+                static const bool separate = [] {
+                    const char* e = std::getenv("SD_SEQ_SEPARATE_KV");
+                    return e != nullptr && e[0] == '1';
+                }();
+                if (separate) {
+                    k = sd_seq_gather(ctx->ggml_ctx, ctx->backend, ggml_cast(ctx->ggml_ctx, k, GGML_TYPE_F16));
+                    v = sd_seq_gather(ctx->ggml_ctx, ctx->backend, ggml_cast(ctx->ggml_ctx, v, GGML_TYPE_F16));
+                } else {
+                    const int64_t kd = k->ne[0];
+                    auto kv = ggml_cast(ctx->ggml_ctx, ggml_concat(ctx->ggml_ctx, k, v, 0), GGML_TYPE_F16);
+                    kv = sd_seq_gather(ctx->ggml_ctx, ctx->backend, kv);
+                    k = ggml_cont(ctx->ggml_ctx, ggml_view_3d(ctx->ggml_ctx, kv, kd, kv->ne[1], kv->ne[2], kv->nb[1], kv->nb[2], 0));
+                    v = ggml_cont(ctx->ggml_ctx, ggml_view_3d(ctx->ggml_ctx, kv, kd, kv->ne[1], kv->ne[2], kv->nb[1], kv->nb[2], kd * ggml_element_size(kv)));
+                }
+            }
+            if (tensor_split_heads && sd_backend_is_tensor_split(ctx->backend) &&
+                !sd_backend_is_sequence_split(ctx->backend) && sd_tensor_split_attention_enabled()) {
+                q = sd_tensor_split_select_features(ctx->ggml_ctx, ctx->backend, q);
+                k = sd_tensor_split_select_features(ctx->ggml_ctx, ctx->backend, k);
             }
 
             const bool strided_qk = ctx->flash_attn_enabled && !ctx->sage_attn_enabled &&

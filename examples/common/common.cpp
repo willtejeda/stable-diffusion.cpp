@@ -1168,6 +1168,10 @@ ArgOptions SDGenerationParams::get_options() {
          "number of Qwen Image Layered layers; latent/output count is layers + 1 (default: 3)",
          &qwen_image_layers},
         {"",
+         "--ref-max-side",
+         "cap reference image long sides without enlarging smaller inputs (0 disables, maximum 8192)",
+         &ref_max_side},
+        {"",
          "--video-frames",
          "video frames; unset uses the library default",
          &video_frames},
@@ -2039,6 +2043,9 @@ bool SDGenerationParams::from_json_str(
     load_if_exists("width", width);
     load_if_exists("height", height);
     load_if_exists("batch_count", batch_count);
+    load_if_exists("ref_max_side", ref_max_side);
+    if (ref_max_side && (*ref_max_side < 0 || *ref_max_side > 8192))
+        throw std::invalid_argument("ref_max_side must be an integer from 0 to 8192");
     load_if_exists("qwen_image_layers", qwen_image_layers);
     load_if_exists("video_frames", video_frames);
     load_if_exists("fps", fps);
@@ -2535,6 +2542,7 @@ SDOptPtr SDGenerationParams::to_image_opt() {
     opt.set_int("seed", seed);
     opt.set_int("batch_count", batch_count);
     opt.set_int("qwen_image_layers", qwen_image_layers);
+    opt.set_int("ref_max_side", ref_max_side);
     opt.set_image("control_image", control_image.get());
     opt.set_float("control_strength", control_strength);
     opt.set_string("control_type", control_type);

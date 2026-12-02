@@ -49,6 +49,12 @@ const sd_tensor_t* sd_result_get_image(const sd_result_t* result, size_t index) 
 }
 
 const char* sd_result_get_generation_info(const sd_result_t* result, size_t index) {
+    if (result && result->kind == SD_RESULT_VIDEO && result->images.empty() && index == 0 &&
+        result->generation_infos.size() == 1 &&
+        result->generation_infos[0] == R"({"video_latent_exported":true})") {
+        sd::api::clear_error();
+        return result->generation_infos[0].c_str();
+    }
     if (!sd_result_get_image(result, index))
         return nullptr;
     return result->generation_infos[result->kind == SD_RESULT_VIDEO ? 0 : index].c_str();

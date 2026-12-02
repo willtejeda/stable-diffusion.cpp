@@ -99,6 +99,7 @@ static json make_img_gen_defaults_json(const SDGenerationParams& defaults, const
         {"seed", defaults.seed},
         {"batch_count", defaults.batch_count},
         {"qwen_image_layers", defaults.qwen_image_layers},
+        {"ref_max_side", defaults.ref_max_side},
         {"control_strength", defaults.control_strength},
         {"control_type", defaults.control_type},
         {"ip_adapter_strength", defaults.ip_adapter_strength},

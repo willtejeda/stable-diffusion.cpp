@@ -100,6 +100,7 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "image_hires" %}
 {% endif %}
-    image = vae_decode(vae, {{to_vae}}(vae, {{result_latent}}){{vae_run_options}})
+    final_decoder = {{final_decoder}}
+    image = vae_decode(final_decoder, {{to_vae}}(final_decoder, {{result_latent}}){{vae_run_options}})
     return {image = image, latent = {{result_latent}}}
 }

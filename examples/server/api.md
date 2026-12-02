@@ -969,6 +969,7 @@ LTX and Wan preserve causal state between temporal tiles. Hunyuan Video and TAEH
 | Field | Type |
 | --- | --- |
 | `batch_count` | `integer` |
+| `ref_max_side` | `integer` (0–8192) |
 | `control_strength` | `number` |
 | `control_type` | `string` |
 | `ip_adapter_strength` | `number` |
@@ -1214,12 +1215,19 @@ Top-level scalar fields:
 | `strength` | `number` |
 | `seed` | `integer` |
 | `batch_count` | `integer` |
+| `ref_max_side` | `integer` (0–8192) |
 | `control_strength` | `number` |
 | `control_type` | `string` |
 | `ip_adapter_strength` | `number` |
 | `embed_image_metadata` | `boolean` |
 | `preview` | `string` |
 | `preview_interval` | `integer` |
+
+`ref_max_side` caps the long side of each reference without changing the output
+size. Images below the cap are only edge-padded to the required model alignment;
+larger images are resized first. `0` disables the cap, and omission keeps the
+server default (`--ref-max-side`, normally unset). OpenAI image requests can also
+set it inside `sd_cpp_extra_args`.
 
 Image fields:
 

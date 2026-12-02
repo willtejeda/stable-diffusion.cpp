@@ -47,6 +47,7 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "image_hires" %}
 {% endif %}
-    image = map(tensor::to_list(tensor::arange(0, layers)), process = decode_layer, args = {vae = vae, latent = {{result_latent}}})
+    final_decoder = {{final_decoder}}
+    image = map(tensor::to_list(tensor::arange(0, layers)), process = decode_layer, args = {vae = final_decoder, latent = {{result_latent}}})
     return {image = image, latent = {{result_latent}}}
 }

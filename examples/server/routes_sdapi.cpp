@@ -314,6 +314,12 @@ static bool build_sdapi_img_gen_request(const json& j,
     load_input("height", request.gen_params.height);
     load_input("clip_skip", request.gen_params.clip_skip);
 
+    if (j.contains("ref_max_side") &&
+        !request.gen_params.from_json_str(json{{"ref_max_side", j["ref_max_side"]}}.dump())) {
+        error_message = "ref_max_side must be an integer from 0 to 8192";
+        return false;
+    }
+
     if (!img2img && j.value("enable_hr", false)) {
         request.gen_params.hires_enabled = true;
         request.gen_params.hires_scale   = j.value("hr_scale", request.gen_params.hires_scale);

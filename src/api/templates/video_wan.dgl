@@ -7,6 +7,17 @@ var {
 {% include "video_helpers" %}
 
 fn main({{inputs}}) {
+{% if flags.replay %}
+    vae = {{vae_loader}}(vae_path{{vae_options}})
+    final_decoder = {{final_decoder}}
+{% if flags.export_latent %}
+    decode_latent = private_video_export(replay_latent)
+{% else %}
+    decode_latent = replay_latent
+{% endif %}
+    output_frames = vae_decode(final_decoder, dit_to_vae_latents(final_decoder, decode_latent){{vae_run_options}})
+    return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = replay_latent, audio = {}}
+{% else %}
     base_model = load_dit(model_path{{model_options}})
     base_text = load_text_encoder(text_path{{text_options}})
     vae = {{vae_loader}}(vae_path{{vae_options}})
@@ -198,9 +209,21 @@ fn main({{inputs}}) {
     latent = sample(start, sigmas, predict = guided, method = method, rng = sampler_rng, eta = eta{{sample_options}})
 {% endif %}
 {% if flags.vace_reference %}
-    output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent[:, :, 1:]){{vae_run_options}})
+    video_latent = latent[:, :, 1:]
 {% else %}
-    output_frames = vae_decode(vae, dit_to_vae_latents(vae, latent){{vae_run_options}})
+    video_latent = latent
 {% endif %}
+{% if flags.latent_only %}
+    return {video_latent = video_latent}
+{% else %}
+    final_decoder = {{final_decoder}}
+{% if flags.export_latent %}
+    decode_latent = private_video_export(video_latent)
+{% else %}
+    decode_latent = video_latent
+{% endif %}
+    output_frames = vae_decode(final_decoder, dit_to_vae_latents(final_decoder, decode_latent){{vae_run_options}})
     return {video = {frames = output_frames, fps_num = fps, fps_den = 1}, latent = latent, audio = {{audio}}}
+{% endif %}
+{% endif %}
 }

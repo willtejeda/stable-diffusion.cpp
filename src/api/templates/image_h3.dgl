@@ -80,10 +80,11 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "image_hires" %}
 {% endif %}
+    final_decoder = {{final_decoder}}
 {% if flags.ph3 %}
-    image = vae_decode(vae, dit_to_vae_latents(vae, {{result_latent}}[:, :, :, :24]){{vae_run_options}})
+    image = vae_decode(final_decoder, dit_to_vae_latents(final_decoder, {{result_latent}}[:, :, :, :24]){{vae_run_options}})
 {% else %}
-    image = vae_decode(vae, dit_to_vae_latents(vae, {{result_latent}}){{vae_run_options}})
+    image = vae_decode(final_decoder, dit_to_vae_latents(final_decoder, {{result_latent}}){{vae_run_options}})
 {% endif %}
     return {image = image, latent = {{result_latent}}}
 }

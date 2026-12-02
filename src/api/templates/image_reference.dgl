@@ -1,5 +1,23 @@
     {{name}}_original = image::to_f32({{name}}, channels = {{channels}})
-{% if center_crop %}
+{% if capped %}
+{% if rescale %}
+    {{name}}_scaled = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = "lanczos")
+{% else %}
+    {{name}}_scaled = {{name}}_original
+{% endif %}
+{% if pad_w %}
+    {{name}}_right = tensor::crop({{name}}_scaled, axes = [0], start = [{{width}} - 1], size = [1])
+    {{name}}_padded_w = tensor::concat([{{name}}_scaled, tensor::broadcast_to({{name}}_right, [{{extra_w}}, {{height}}, {{channels}}, 1])], axis = 0)
+{% else %}
+    {{name}}_padded_w = {{name}}_scaled
+{% endif %}
+{% if pad_h %}
+    {{name}}_bottom = tensor::crop({{name}}_padded_w, axes = [1], start = [{{height}} - 1], size = [1])
+    {{name}}_pixels = tensor::concat([{{name}}_padded_w, tensor::broadcast_to({{name}}_bottom, [{{width}} + {{extra_w}}, {{extra_h}}, {{channels}}, 1])], axis = 1)
+{% else %}
+    {{name}}_pixels = {{name}}_padded_w
+{% endif %}
+{% elif center_crop %}
     {{name}}_resized = tensor::interpolate({{name}}_original, size = [{{resize_width}}, {{resize_height}}], mode = "lanczos")
     {{name}}_pixels = tensor::crop({{name}}_resized, axes = [0, 1], start = [{{crop_x}}, {{crop_y}}], size = [{{width}}, {{height}}])
 {% else %}

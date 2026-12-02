@@ -7,6 +7,7 @@
 #include <unordered_set>
 
 #include "core/ggml_extend_backend.h"
+#include "core/tensor_split.h"
 #include "core/util.h"
 #include "weights/capacity.h"
 #include "weights/reclaim_planner.h"
@@ -28,6 +29,12 @@ sd::weights::Snapshot ModelManager::residency_snapshot(const sd::weights::Reques
     protect_prefetched_states(prefetched);
     const bool host   = tier == Tier::Host;
     const auto device = backend ? ggml_backend_get_device(backend) : nullptr;
+    const auto cards = sd_backend_is_tensor_split(backend) ? sd_tensor_split_card_backends(backend) : std::vector<ggml_backend_t>{};
+    auto on_target = [&](ggml_backend_dev_t candidate) {
+        return candidate == device || std::any_of(cards.begin(), cards.end(), [&](auto card) {
+            return candidate == ggml_backend_get_device(card);
+        });
+    };
     auto in_tier      = [&](ggml_backend_buffer_t buffer) {
         if (buffer == nullptr || ggml_backend_buffer_is_host(buffer) != host)
             return false;
@@ -37,10 +44,10 @@ sd::weights::Snapshot ModelManager::residency_snapshot(const sd::weights::Reques
         const auto split = split_buffer_devices_.find(type);
         if (split != split_buffer_devices_.end()) {
             return std::any_of(split->second.begin(), split->second.end(), [&](const auto& entry) {
-                return ggml_backend_get_device(entry.first) == device;
+                return on_target(ggml_backend_get_device(entry.first));
             });
         }
-        return ggml_backend_buft_get_device(type) == device;
+        return on_target(ggml_backend_buft_get_device(type));
     };
     auto copy_of = [&](TensorState* state) {
         Copy copy;

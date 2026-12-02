@@ -151,6 +151,7 @@ namespace sd {
         sd::Image init_image{};
         sd::Image* ref_images{};
         int ref_images_count{};
+        int ref_max_side{};
         sd::Image mask_image{};
         int width{};
         int height{};

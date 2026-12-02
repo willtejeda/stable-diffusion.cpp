@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <fstream>
 #include <filesystem>
+#include <limits>
 #include <random>
 
 #include "api/generation_program.h"
@@ -175,13 +178,29 @@ namespace sd::api {
         if (context.progress)
             context.progress(&translated, context.progress_data);
     }
+    static void export_video_latent(const char* path, const dgl::Value& value);
+
 
     dgl::Value execute_program(GenerationContext& context, const GenerationProgram& program, const dgl::Graph* compiled) {
         context.check_cancelled();
         FileAccessScope access(context.file_access);
         dgl::Graph graph;
+        dgl::Registry private_operations;
         if (!compiled) {
-            graph    = dgl::compile(program.source, dgl::operations(), !program.inputs.empty());
+            const char* export_path = std::getenv("SD_VIDEO_LATENT_EXPORT_FILE");
+            if (export_path && *export_path) {
+                private_operations = dgl::operations();
+                private_operations["private_video_export"] = dgl::make_operation(
+                    {dgl::required("tensor", dgl::Kind::Tensor)}, {dgl::Kind::Tensor},
+                    [path = std::string(export_path)](dgl::Values& args, dgl::RunState&) {
+                        const auto& latent = args.at("tensor");
+                        export_video_latent(path.c_str(), latent);
+                        return latent;
+                    });
+                graph = dgl::compile(program.source, private_operations, !program.inputs.empty());
+            } else {
+                graph = dgl::compile(program.source, dgl::operations(), !program.inputs.empty());
+            }
             compiled = &graph;
         }
         context.check_cancelled();
@@ -245,6 +264,26 @@ namespace sd::api {
         *out = result.release();
         return SD_STATUS_OK;
     }
+    static void export_video_latent(const char* path, const dgl::Value& value) {
+        const auto latent = value.as<sd_tensor_t>();
+        if (!latent || latent->type != SD_TENSOR_F32 || latent->shape().size() != 5)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid video latent for export");
+        int32_t header[8] = {5, 0, 0};
+        for (size_t i = 0; i < 5; ++i) {
+            const auto dim = latent->shape()[i];
+            if (dim <= 0 || dim > std::numeric_limits<int32_t>::max())
+                throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "invalid video latent export shape");
+            header[i + 3] = static_cast<int32_t>(dim);
+        }
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        if (!file.write(reinterpret_cast<const char*>(header), sizeof(header)) ||
+            !file.write(static_cast<const char*>(latent->data()), latent->bytes))
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "cannot write video latent export file");
+        file.close();
+        if (!file)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "cannot write video latent export file");
+    }
+
     sd_status_t generate_video(GenerationContext& context, const sd_vid_gen_opt_t* options, sd_result_t** out) {
         GenerationRun request(context);
         FileAccessScope access(context.file_access);
@@ -256,7 +295,16 @@ namespace sd::api {
         auto program = video_program(context, config.video, snapshot.get(), resolved_seed(config.video.seed));
         auto value   = execute_program(context, program);
         auto result  = std::make_unique<sd_result_t>();
-        set_program_video(*result, value, program.source);
+        const char* replay = std::getenv("SD_VIDEO_LATENT_REPLAY_FILE");
+        const char* latent_only = std::getenv("SD_WAN_LATENT_ONLY_FILE");
+        if (latent_only && *latent_only && !(replay && *replay)) {
+            export_video_latent(latent_only, value.fields.at("video_latent"));
+            result->kind = SD_RESULT_VIDEO;
+            result->fps = config.video.fps;
+            result->generation_infos = {R"({"video_latent_exported":true})"};
+        } else {
+            set_program_video(*result, value, program.source);
+        }
         context.check_cancelled();
         *out = result.release();
         return SD_STATUS_OK;

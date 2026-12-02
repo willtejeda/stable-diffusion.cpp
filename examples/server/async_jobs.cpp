@@ -321,14 +321,17 @@ json make_async_job_json(const AsyncJobManager& manager, const AsyncGenerationJo
         if (job.kind == AsyncJobKind::Dgl) {
             result["result"] = job.dgl_result_info;
         } else if (job.kind == AsyncJobKind::VidGen) {
-            result["result"] = {
-                {"output_format", job.vid_gen.output_format},
-                {"mime_type", job.result_media_mime_type},
-                {"fps", job.result_fps},
-                {"frame_count", job.result_frame_count},
-                {"b64_json", job.result_media_b64},
-                {"generation_info", job.result_generation_info},
-            };
+            result["result"] = {{"generation_info", job.result_generation_info}};
+            if (!job.result_generation_info.is_object() ||
+                !job.result_generation_info.value("video_latent_exported", false)) {
+                result["result"].update({
+                    {"output_format", job.vid_gen.output_format},
+                    {"mime_type", job.result_media_mime_type},
+                    {"fps", job.result_fps},
+                    {"frame_count", job.result_frame_count},
+                    {"b64_json", job.result_media_b64},
+                });
+            }
         } else {
             json images = json::array();
             for (size_t i = 0; i < job.result_images_b64.size(); ++i) {
@@ -485,15 +488,27 @@ bool execute_vid_gen_job(ServerRuntime& runtime,
         sd_result_t* generated = nullptr;
         if (generate_sd_video(runtime.sd_ctx, params, &generated)) {
             output_fps      = sd_result_get_fps(generated);
-            generated_audio = retain_result_audio(generated);
-
-            results.adopt_video(generated);
-            output_info = results.generation_info(0);
-            if (job.vid_gen.gen_params.embed_image_metadata)
-                str_params = results.generation_info(0);
+            if (sd_result_get_image_count(generated) == 0) {
+                const char* info = sd_result_get_generation_info(generated, 0);
+                if (info)
+                    output_info = json::parse(info, nullptr, false);
+                sd_result_free(generated);
+            } else {
+                generated_audio = retain_result_audio(generated);
+                results.adopt_video(generated);
+                output_info = results.generation_info(0);
+                if (job.vid_gen.gen_params.embed_image_metadata)
+                    str_params = results.generation_info(0);
+            }
         } else {
             error_message = sd_get_last_error();
         }
+    }
+
+    if (!job.cancel_requested.load() && output_info.is_object() &&
+        output_info.value("video_latent_exported", false)) {
+        free_sd_audio(generated_audio);
+        return true;
     }
 
     num_results = results.count();

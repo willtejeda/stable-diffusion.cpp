@@ -76,6 +76,7 @@ fn main({{inputs}}) {
 {% if flags.hires %}
 {% include "image_hires" %}
 {% endif %}
-    image = vae_decode(vae, dit_to_vae_latents(vae, {{result_latent}}[:, :, 16:144]){{vae_run_options}})
+    final_decoder = {{final_decoder}}
+    image = vae_decode(final_decoder, dit_to_vae_latents(final_decoder, {{result_latent}}[:, :, 16:144]){{vae_run_options}})
     return {image = image, latent = {{result_latent}}}
 }
