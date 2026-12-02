@@ -20,6 +20,14 @@ namespace sd::dgl::models {
 
     bool TextEncoder::init(TextEncoderLoadParams params) {
         tokenizer_ = std::move(params.tokenizer);
+        if ((!params.h3_pk_sink.empty() || !params.h3_pk_tokenizer.empty()) && params.h3_pk_key.empty())
+            throw std::runtime_error("H3 Plato's Key sink/tokenizer requires a key");
+        if (!params.h3_pk_key.empty() &&
+            (params.h3_pk_sink.empty() || params.h3_pk_tokenizer.empty() ||
+             !params.connectors_path.empty() || !params.vision_path.empty()))
+            throw std::runtime_error("H3 Plato's Key requires a sink and target tokenizer and cannot use another connector or vision encoder");
+        h3_pk_key_ = params.h3_pk_key;
+        h3_pk_tokenizer_ = std::move(params.h3_pk_tokenizer);
         WeightSources sources{
             {params.connectors_path, "embeddings_connectors."},
             {params.vision_path, "text_encoders.llm.visual."},
@@ -27,6 +35,8 @@ namespace sd::dgl::models {
             {params.t5_path, "text_encoders.t5xxl.transformer."},
             {params.clip_l_path, "clip_l."},
             {params.clip_g_path, "clip_g."},
+            {params.h3_pk_key, "text_encoders.h3_pk."},
+            {params.h3_pk_sink, "text_encoders.h3_pk."},
         };
         return runtime_.init(std::move(params.model),
                              [&sources](ModelLoader& loader, const ModelLoadParams& model, SDVersion& family, FamilyProbeCache& family_probes) {
@@ -36,6 +46,10 @@ namespace sd::dgl::models {
 
     bool TextEncoder::build_runners() {
         auto context              = runtime_.model_build_context();
+        if (!h3_pk_key_.empty() && !sd_version_is_minimax_h3(context.version))
+            throw std::runtime_error("Plato's Key is only supported for MiniMax-H3");
+        context.h3_pk_key = h3_pk_key_;
+        context.h3_pk_tokenizer = h3_pk_tokenizer_;
         context.build_conditioner = true;
         context.build_diffusion   = false;
         context.build_auxiliary   = false;

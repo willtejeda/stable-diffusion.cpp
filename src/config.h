@@ -81,6 +81,9 @@ namespace sd {
         const char* high_noise_diffusion_model_path{};
         const char* uncond_diffusion_model_path{};
         const char* embeddings_connectors_path{};
+        const char* h3_pk_key{};
+        const char* h3_pk_sink{};
+        const char* h3_pk_tokenizer{};
         const char* vae_path{};
         const char* audio_vae_path{};
         const char* audio_encoder_path{};

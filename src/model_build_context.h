@@ -48,6 +48,8 @@ namespace sd::model_builders {
         bool build_conditioner = true;
         bool build_diffusion   = true;
         bool build_auxiliary   = true;
+        std::string h3_pk_key;
+        std::string h3_pk_tokenizer;
     };
 
     struct CoreRunners {

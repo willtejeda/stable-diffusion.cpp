@@ -23,6 +23,9 @@ namespace sd::api {
             throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "MiniMax-H3 references and start/end keyframes cannot be combined");
         if (!references && first.empty() && last.empty())
             return;
+        const auto* pk_key = request.context.model.config.context.h3_pk_key;
+        if (pk_key && *pk_key)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "H3 Plato's Key video supports text-only generation; use the standard encoder for reference media or keyframes");
         auto& prepare = request.fields["references"];
         std::vector<std::string> visuals, sounds, presentation, blocks, keys;
         const auto encode_visual = [&](const std::string& pixels, const nlohmann::json& options = nlohmann::json::object()) {

@@ -307,6 +307,9 @@ static void add_context_specs(std::vector<ParamSpec>& specs) {
     ctx.boolean("eager_load", &sd::ContextConfig::eager_load);
     ctx.array("embeddings", &sd::ContextConfig::embeddings, &sd::ContextConfig::embedding_count);
     ctx.string("embeddings_connectors_path", &sd::ContextConfig::embeddings_connectors_path);
+    ctx.string("h3_pk_key", &sd::ContextConfig::h3_pk_key);
+    ctx.string("h3_pk_sink", &sd::ContextConfig::h3_pk_sink);
+    ctx.string("h3_pk_tokenizer", &sd::ContextConfig::h3_pk_tokenizer);
     ctx.boolean("enable_mmap", &sd::ContextConfig::enable_mmap);
     ctx.boolean("flash_attn", &sd::ContextConfig::flash_attn);
     ctx.boolean("force_sdxl_vae_conv_scale", &sd::ContextConfig::force_sdxl_vae_conv_scale);

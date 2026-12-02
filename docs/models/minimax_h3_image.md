@@ -37,6 +37,26 @@ proof of concept: outputs are close to, not identical to, the 32B encoder. See
 the [model card](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3) for
 measurements and limitations.
 
+### Plato's Key (opt-in)
+
+For MiniMax-H3-Image and MiniMax-H3 video, use a Qwen3.5 text-only GGUF
+and its matching [Plato's Key](https://huggingface.co/Alissonerdx/TE-PK-Minimax-H3/tree/973b0fb2c7a758f31c8874982070e94ad2fa1226):
+
+```sh
+--llm Qwen3.5-4B-Q4_K_M.gguf \
+--tokenizer qwen35/tokenizer.json \
+--h3-pk-key qwen35-4b-key.safetensors \
+--h3-pk-sink token0_sink.safetensors \
+--h3-pk-tokenizer qwen3-vl/tokenizer.json
+```
+
+Use a text-only `pk_lora` key for the exact donor model, or a single-tap
+`pk_ridge` key with the same tokenization as Qwen3-VL. Do not combine these
+options with `--embeddings-connectors` or `--llm_vision`. Image editing
+still passes the reference to the diffusion model, but this encoder does not
+see it. Video with reference media or keyframes requires the standard
+encoder. Without `--h3-pk-key`, the standard encoder path is unchanged.
+
 Use a single-file diffusion checkpoint with the six-step PDD output heads
 included, such as `minimax_h3_image_pruned_bf16.safetensors` or its INT8 ConvRot
 version. Use the MiniMax-H3-Image VAE; the MiniMax-H3 video VAE and P-H3-Image

@@ -1903,7 +1903,7 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
         }
     }
 
-    if (version == VERSION_MOSS_IMAGE) {
+    if (version == VERSION_MOSS_IMAGE || sd_version_is_minimax_h3(version)) {
         const std::string te_prefix = "text_encoders.llm.";
         if (starts_with(name, te_prefix + "blk.")) {
             static const std::vector<std::pair<std::string, std::string>> qwen35_name_map = {

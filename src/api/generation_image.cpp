@@ -116,9 +116,10 @@ namespace sd::api {
             request.fields["negative_predictor_options"] += ", reference_blocks = " + literal(blocks);
             request.fields["reference_predictor_options"] += ", reference_blocks = " + literal(blocks);
         }
-        if (has_vision || sd_version_is_minimax_h3_image(version) ||
-            version == VERSION_FIBO2 || sd_version_is_llada_image(version) || sd_version_is_krea2(version) ||
-            sd_version_is_mage_flow(version) || sd_version_is_longcat(version) || sd_version_is_boogu_image(version)) {
+        const auto* pk_key = request.context.model.config.context.h3_pk_key;
+        const bool h3_vision = sd_version_is_minimax_h3_image(version) && (!pk_key || !*pk_key);
+        if (has_vision || h3_vision || version == VERSION_FIBO2 || sd_version_is_llada_image(version) ||
+            sd_version_is_krea2(version) || sd_version_is_mage_flow(version) || sd_version_is_longcat(version) || sd_version_is_boogu_image(version)) {
             request.fields["prompt_options"] += ", media = [" + pixels + "]";
             if (!sd_version_is_llada_image(version) && version != VERSION_FIBO2)
                 request.fields["negative_prompt_options"] += ", media = [" + pixels + "]";

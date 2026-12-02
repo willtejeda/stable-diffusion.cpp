@@ -20,17 +20,24 @@ namespace sd::dgl::models {
         std::string t5_path;
         std::string clip_l_path;
         std::string clip_g_path;
+        std::string h3_pk_key;
+        std::string h3_pk_sink;
+        std::string h3_pk_tokenizer;
     };
 
     class TextEncoder final : public Model {
         ModelRuntime runtime_;
         TokenizerConfig tokenizer_;
+        std::string h3_pk_key_;
+        std::string h3_pk_tokenizer_;
 
         bool refresh_weights() override { return runtime_.refresh_weights(); }
         bool attach_loras() override { return runtime_.attach_loras(); }
         bool build_variant(const Model& source, ModelLoader loader) override {
             const auto& base = static_cast<const TextEncoder&>(source);
             tokenizer_       = base.tokenizer_;
+            h3_pk_key_       = base.h3_pk_key_;
+            h3_pk_tokenizer_ = base.h3_pk_tokenizer_;
             return runtime_.build_variant(base.runtime_, std::move(loader));
         }
 

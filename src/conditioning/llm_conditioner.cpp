@@ -23,6 +23,7 @@
 #include "model/te/llm.hpp"
 #include "model/te/ph3_image_connector.hpp"
 #include "model/te/t5.hpp"
+#include "tokenizers/hf_tokenizer.h"
 #include "tokenizers/mistral_tokenizer.h"
 #include "tokenizers/qwen2_tokenizer.h"
 #include "tokenizers/tokenizer_config.h"
@@ -36,6 +37,7 @@ struct LLMEmbedder : public Conditioner {
     std::shared_ptr<T5Runner> byt5;
     std::shared_ptr<PH3ImageTextConnectorRunner> ph3_connector;
     std::shared_ptr<ClipProjConnectorRunner> clipproj_connector;
+    std::shared_ptr<HFTokenizer> h3_pk_target_tokenizer;
 
     bool supports_prompt_images() const override {
         return llm->supports_prompt_images();
@@ -62,9 +64,14 @@ struct LLMEmbedder : public Conditioner {
                 SDVersion version,
                 bool enable_vision,
                 std::shared_ptr<RunnerWeightManager> weight_manager,
-                const TokenizerConfig& tokenizers)
+                const TokenizerConfig& tokenizers,
+                const std::string& h3_pk_key = {},
+                const std::string& h3_pk_tokenizer = {})
         : version(version) {
         if (!tokenizers.has(TokenizerConfig::MAIN)) {
+            if (!h3_pk_key.empty()) {
+                throw std::runtime_error("H3 Plato's Key requires the Qwen3.5 donor tokenizer.json via --tokenizer");
+            }
             if (sd_version_is_lens(version)) {
                 throw std::runtime_error("Lens requires an external GPT-OSS tokenizer.json; pass --tokenizer FILE or set the tokenizer context option");
             }
@@ -101,7 +108,11 @@ struct LLMEmbedder : public Conditioner {
         } else if (version == VERSION_MOSS_IMAGE) {
             arch = LLM::LLMArch::QWEN3_5;
         }
-        if (arch == LLM::LLMArch::QWEN2_5_VL || arch == LLM::LLMArch::QWEN3_VL || arch == LLM::LLMArch::QWEN3_5) {
+        if (!h3_pk_key.empty()) {
+            arch = LLM::LLMArch::QWEN3_5;
+            enable_vision = false;
+        }
+        if (h3_pk_key.empty() && (arch == LLM::LLMArch::QWEN2_5_VL || arch == LLM::LLMArch::QWEN3_VL || arch == LLM::LLMArch::QWEN3_5)) {
             for (const auto& entry : tensor_storage_map) {
                 if (starts_with(entry.first, "text_encoders.llm.visual.")) {
                     enable_vision = true;
@@ -115,7 +126,11 @@ struct LLMEmbedder : public Conditioner {
                                                "text_encoders.llm",
                                                enable_vision,
                                                weight_manager);
-        if (sd_version_is_minimax_h3(version)) {
+        if (!h3_pk_key.empty()) {
+            llm->configure_h3_pk(tensor_storage_map, h3_pk_key);
+            const TokenizerConfig target(h3_pk_tokenizer.c_str());
+            h3_pk_target_tokenizer = std::static_pointer_cast<HFTokenizer>(target.create(TokenizerConfig::MAIN, 152064, 151643));
+        } else if (sd_version_is_minimax_h3(version)) {
             const bool has_ph3_connector      = tensor_storage_map.count(std::string(PH3ImageTextConnectorRunner::prefix) + ".proj.weight") != 0;
             const bool has_clipproj_connector = tensor_storage_map.count(std::string(ClipProjConnectorRunner::prefix) + ".mean_in") != 0;
             if (has_ph3_connector) {
@@ -333,6 +348,7 @@ struct LLMEmbedder : public Conditioner {
                                                                                   const std::string& suffix                                          = "",
                                                                                   const std::vector<std::pair<int, sd::Tensor<float>>>& image_embeds = {}) {
         auto parsed_attention = parse_text_attention(text, attn_range, spell_quotes);
+        Tokenizer& prompt_tokenizer = llm->h3_pk && llm->h3_pk->spec.forced_seg ? *h3_pk_target_tokenizer : *tokenizer;
 
         {
             std::stringstream ss;
@@ -350,7 +366,7 @@ struct LLMEmbedder : public Conditioner {
             const std::string& curr_text = item.first;
             float curr_weight            = item.second;
             std::vector<int> curr_tokens;
-            if (!tokenizer->encode(curr_text, curr_tokens, nullptr)) {
+            if (!prompt_tokenizer.encode(curr_text, curr_tokens, nullptr)) {
                 return {};
             }
             tokens.insert(tokens.end(), curr_tokens.begin(), curr_tokens.end());
@@ -372,7 +388,7 @@ struct LLMEmbedder : public Conditioner {
 
         if (!suffix.empty()) {
             std::vector<int> suffix_tokens;
-            if (!tokenizer->encode(suffix, suffix_tokens) || suffix_tokens.size() >= max_length) {
+            if (!prompt_tokenizer.encode(suffix, suffix_tokens) || suffix_tokens.size() >= max_length) {
                 return {};
             }
             // Reserve the assistant-turn marker before truncating the caption.
@@ -388,7 +404,7 @@ struct LLMEmbedder : public Conditioner {
             min_length = std::min(max_length, ((tokens.size() + 79) / 80) * 80);
         }
         std::vector<float> mask;
-        tokenizer->pad_tokens(tokens, &weights, &mask, min_length, max_length);
+        prompt_tokenizer.pad_tokens(tokens, &weights, &mask, min_length, max_length);
 
         // Keep masks and weights in expanded coordinates, but only look up one token per image.
         for (auto it = image_embeds.rbegin(); it != image_embeds.rend(); ++it) {
@@ -497,21 +513,50 @@ struct LLMEmbedder : public Conditioner {
             return {};
         }
 
-        sd::Tensor<int32_t> input_ids({static_cast<int64_t>(tokens.size())}, tokens);
+        sd::Tensor<int32_t> gather;
+        std::vector<float> expanded_mask;
+        std::vector<int32_t> donor_ids;
+        if (llm->h3_pk && llm->h3_pk->spec.forced_seg) {
+            // Decode each target token independently, including split UTF-8
+            // bytes, then retain the last donor position for that token.
+            std::vector<int32_t> last;
+            last.reserve(tokens.size());
+            donor_ids.reserve(tokens.size());
+            expanded_mask.reserve(mask.size());
+            std::vector<int> fallback, piece_tokens;
+            if (!tokenizer->encode(" ", fallback))
+                throw std::runtime_error("Failed to encode Plato's Key fallback token");
+            if (fallback.empty())
+                fallback.push_back(0);
+            std::string piece;
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                if (!h3_pk_target_tokenizer->decode_piece(tokens[i], piece) || !tokenizer->encode(piece, piece_tokens))
+                    throw std::runtime_error("Failed to tokenize a Plato's Key segment");
+                const auto& sub = piece_tokens.empty() ? fallback : piece_tokens;
+                donor_ids.insert(donor_ids.end(), sub.begin(), sub.end());
+                expanded_mask.insert(expanded_mask.end(), sub.size(), mask[i]);
+                last.push_back(static_cast<int32_t>(donor_ids.size() - 1));
+            }
+            const auto slots = static_cast<int64_t>(last.size());
+            gather = sd::Tensor<int32_t>({slots}, std::move(last));
+        }
+        const auto& ids = donor_ids.empty() ? tokens : donor_ids;
+        const auto& forward_mask = expanded_mask.empty() ? mask : expanded_mask;
+        sd::Tensor<int32_t> input_ids({static_cast<int64_t>(ids.size())}, ids);
         sd::Tensor<float> attention_mask;
-        if (!mask.empty()) {
-            attention_mask                     = sd::Tensor<float>({static_cast<int64_t>(mask.size()), static_cast<int64_t>(mask.size())});
+        if (!forward_mask.empty()) {
+            attention_mask                     = sd::Tensor<float>({static_cast<int64_t>(forward_mask.size()), static_cast<int64_t>(forward_mask.size())});
             const float masked_attention_value = -std::numeric_limits<float>::max() / 4.0f;
-            for (size_t i1 = 0; i1 < mask.size(); ++i1) {
-                for (size_t i0 = 0; i0 < mask.size(); ++i0) {
+            for (size_t i1 = 0; i1 < forward_mask.size(); ++i1) {
+                for (size_t i0 = 0; i0 < forward_mask.size(); ++i0) {
                     float value = 0.0f;
-                    if (mask[i0] == 0.0f) {
+                    if (forward_mask[i0] == 0.0f) {
                         value += masked_attention_value;
                     }
                     if (i0 > i1) {
                         value += masked_attention_value;
                     }
-                    attention_mask[static_cast<int64_t>(i0 + mask.size() * i1)] = value;
+                    attention_mask[static_cast<int64_t>(i0 + forward_mask.size() * i1)] = value;
                 }
             }
         }
@@ -537,7 +582,8 @@ struct LLMEmbedder : public Conditioner {
                                           false,
                                           input_template == nullptr ? deepstack_image_embeds : prepared.deepstack_image_embeds,
                                           input_template == nullptr ? image_grids : prepared.image_grids,
-                                          position_ids);
+                                          position_ids,
+                                          gather);
         if (hidden_states.empty()) {
             LOG_ERROR("LLM prompt encoding failed");
             return {};
@@ -1734,8 +1780,11 @@ namespace sd {
                                                       SDVersion version,
                                                       bool enable_vision,
                                                       std::shared_ptr<DeviceResidencyManager> weight_manager,
-                                                      const TokenizerConfig& tokenizers) {
-        return std::make_shared<LLMEmbedder>(backend, weights, version, enable_vision, std::move(weight_manager), tokenizers);
+                                                      const TokenizerConfig& tokenizers,
+                                                      const std::string& h3_pk_key,
+                                                      const std::string& h3_pk_tokenizer) {
+        return std::make_shared<LLMEmbedder>(backend, weights, version, enable_vision, std::move(weight_manager), tokenizers,
+                                              h3_pk_key, h3_pk_tokenizer);
     }
 
     std::shared_ptr<Conditioner> make_fibo2_conditioner(ggml_backend_t backend,

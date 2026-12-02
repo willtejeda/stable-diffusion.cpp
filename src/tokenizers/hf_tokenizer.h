@@ -21,6 +21,7 @@ public:
     void add_special_token(const std::string& token) override;
     bool encode(const std::string& text, std::vector<int>& tokens, on_new_token_cb_t on_new_token_cb = nullptr, std::string* error = nullptr) override;
     bool decode(const std::vector<int>& tokens, std::string& text, std::string* error = nullptr) const override;
+    bool decode_piece(int token_id, std::string& text) const;
 };
 
 #endif  // __SD_TOKENIZERS_HF_TOKENIZER_H__

@@ -16,7 +16,9 @@ namespace sd {
                                                       SDVersion version,
                                                       bool enable_vision,
                                                       std::shared_ptr<DeviceResidencyManager> weight_manager,
-                                                      const TokenizerConfig& tokenizers);
+                                                      const TokenizerConfig& tokenizers,
+                                                      const std::string& h3_pk_key = {},
+                                                      const std::string& h3_pk_tokenizer = {});
 
     std::shared_ptr<Conditioner> make_fibo2_conditioner(ggml_backend_t backend,
                                                         const String2TensorStorage& weights,

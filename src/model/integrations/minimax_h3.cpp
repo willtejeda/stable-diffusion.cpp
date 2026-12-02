@@ -14,7 +14,9 @@ static bool build_minimax_h3(const sd::model_builders::Context& ctx, const Token
                                                       version,
                                                       true,
                                                       weight_manager,
-                                                      tokenizers);
+                                                      tokenizers,
+                                                      ctx.h3_pk_key,
+                                                      ctx.h3_pk_tokenizer);
     }
     if (ctx.build_diffusion) {
         result.diffusion = std::make_shared<MiniMaxH3::MiniMaxH3Runner>(ctx.backends.runtime_backend(SDBackendModule::DIFFUSION),

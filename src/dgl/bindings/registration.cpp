@@ -462,6 +462,9 @@ namespace sd::dgl {
                 model_path("t5_path", false),
                 model_path("clip_l_path", false),
                 model_path("clip_g_path", false),
+                model_path("h3_pk_key", false),
+                model_path("h3_pk_sink", false),
+                model_path("h3_pk_tokenizer", false),
             });
         registry["load_vae"] = component_loader<models::VAE>(
             SDBackendModule::VAE,

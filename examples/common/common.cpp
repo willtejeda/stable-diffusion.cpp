@@ -448,6 +448,9 @@ ArgOptions SDContextParams::get_options() {
          "path to embeddings connectors (LTXAV or P-H3-Image)",
          0,
          &embeddings_connectors_path},
+        {"", "--h3-pk-key", "MiniMax-H3 text-only Plato's Key safetensors", 0, &h3_pk_key},
+        {"", "--h3-pk-sink", "H3 token-0 sink safetensors for Plato's Key", 0, &h3_pk_sink},
+        {"", "--h3-pk-tokenizer", "Qwen3-VL-32B tokenizer.json for Plato's Key token alignment", 0, &h3_pk_tokenizer},
         {"",
          "--vae",
          "path to standalone vae model",
@@ -930,6 +933,9 @@ std::string SDContextParams::to_string() const {
         << "  high_noise_diffusion_model_path: \"" << high_noise_diffusion_model_path << "\",\n"
         << "  uncond_diffusion_model_path: \"" << uncond_diffusion_model_path << "\",\n"
         << "  embeddings_connectors_path: \"" << embeddings_connectors_path << "\",\n"
+        << "  h3_pk_key: \"" << h3_pk_key << "\",\n"
+        << "  h3_pk_sink: \"" << h3_pk_sink << "\",\n"
+        << "  h3_pk_tokenizer: \"" << h3_pk_tokenizer << "\",\n"
         << "  vae_path: \"" << vae_path << "\",\n"
         << "  vae_format: \"" << vae_format << "\",\n"
         << "  audio_vae_path: \"" << audio_vae_path << "\",\n"
@@ -1017,6 +1023,9 @@ SDOptPtr SDContextParams::to_context_opt() {
     opt.set_string("high_noise_diffusion_model_path", high_noise_diffusion_model_path);
     opt.set_string("uncond_diffusion_model_path", uncond_diffusion_model_path);
     opt.set_string("embeddings_connectors_path", embeddings_connectors_path);
+    opt.set_string("h3_pk_key", h3_pk_key);
+    opt.set_string("h3_pk_sink", h3_pk_sink);
+    opt.set_string("h3_pk_tokenizer", h3_pk_tokenizer);
     opt.set_string("vae_path", vae_path);
     opt.set_string("audio_vae_path", audio_vae_path);
     opt.set_string("audio_encoder_path", audio_encoder_path);

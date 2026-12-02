@@ -179,7 +179,7 @@ namespace sd::api {
         if (vae_path.empty())
             vae_path = text(settings.model_path).empty() ? primary : text(settings.model_path);
         auto text_options = loader_options(settings, SDBackendModule::TE, definition);
-        for (const auto& [key, path] : std::map<std::string, const char*>{{"tokenizer", settings.tokenizer}, {"vision_path", settings.llm_vision_path}, {"connectors_path", settings.embeddings_connectors_path}, {"t5_path", settings.t5xxl_path}, {"clip_l_path", settings.clip_l_path}, {"clip_g_path", settings.clip_g_path}})
+        for (const auto& [key, path] : std::map<std::string, const char*>{{"tokenizer", settings.tokenizer}, {"vision_path", settings.llm_vision_path}, {"connectors_path", settings.embeddings_connectors_path}, {"t5_path", settings.t5xxl_path}, {"clip_l_path", settings.clip_l_path}, {"clip_g_path", settings.clip_g_path}, {"h3_pk_key", settings.h3_pk_key}, {"h3_pk_sink", settings.h3_pk_sink}, {"h3_pk_tokenizer", settings.h3_pk_tokenizer}})
             if (path && *path)
                 text_options[key] = path;
         if (sd_version_is_ltxav(definition.version) || definition.version == VERSION_P_H3_IMAGE)

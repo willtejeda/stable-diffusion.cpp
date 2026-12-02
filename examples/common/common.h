@@ -136,6 +136,9 @@ struct SDContextParams {
     std::string high_noise_diffusion_model_path;
     std::string uncond_diffusion_model_path;
     std::string embeddings_connectors_path;
+    std::string h3_pk_key;
+    std::string h3_pk_sink;
+    std::string h3_pk_tokenizer;
     std::string vae_path;
     std::optional<std::string> vae_format;
     std::string audio_vae_path;

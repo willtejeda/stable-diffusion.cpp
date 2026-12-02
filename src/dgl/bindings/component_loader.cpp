@@ -126,6 +126,9 @@ namespace sd::dgl {
             string_option(args, "t5_path"),
             string_option(args, "clip_l_path"),
             string_option(args, "clip_g_path"),
+            string_option(args, "h3_pk_key"),
+            string_option(args, "h3_pk_sink"),
+            string_option(args, "h3_pk_tokenizer"),
         };
         PreparedResource prepared;
         prepared.key = normalized_model_params(params.model, prepared);
@@ -134,7 +137,10 @@ namespace sd::dgl {
                                            {"connectors_path", &models::TextEncoderLoadParams::connectors_path},
                                            {"t5_path", &models::TextEncoderLoadParams::t5_path},
                                            {"clip_l_path", &models::TextEncoderLoadParams::clip_l_path},
-                                           {"clip_g_path", &models::TextEncoderLoadParams::clip_g_path}}) {
+                                           {"clip_g_path", &models::TextEncoderLoadParams::clip_g_path},
+                                           {"h3_pk_key", &models::TextEncoderLoadParams::h3_pk_key},
+                                           {"h3_pk_sink", &models::TextEncoderLoadParams::h3_pk_sink},
+                                           {"h3_pk_tokenizer", &models::TextEncoderLoadParams::h3_pk_tokenizer}}) {
             auto& path         = params.*member;
             path               = file_key(path, prepared.revision);
             prepared.key[name] = path;

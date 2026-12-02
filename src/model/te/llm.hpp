@@ -29,6 +29,7 @@
 #include "json.hpp"
 #include "model/common/ggml_block.hpp"
 #include "model/common/rope.hpp"
+#include "model/te/h3_platos_key.hpp"
 #include "model_loader.h"
 #include "model_manager.h"
 #include "tokenizers/bpe_tokenizer.h"
@@ -2042,6 +2043,7 @@ namespace LLM {
     };
 
     struct TextModel : public GGMLBlock {
+        std::vector<int> h3_pk_taps;
     protected:
         int64_t num_layers;
         LLMConfig config;
@@ -2080,6 +2082,9 @@ namespace LLM {
             auto norm = config.final_norm ? std::dynamic_pointer_cast<LLMRMSNorm>(blocks["norm"])
                                           : nullptr;
             std::vector<ggml_tensor*> intermediate_outputs;
+            std::vector<ggml_tensor*> pk_hidden;
+            if (!h3_pk_taps.empty())
+                pk_hidden.resize(static_cast<size_t>(num_layers + 2));
 
             if (config.normalize_input) {
                 x = ggml_ext_scale(ctx, x, std::sqrt(static_cast<float>(config.hidden_size)), true);
@@ -2087,6 +2092,8 @@ namespace LLM {
             if (return_all_hidden_states) {
                 intermediate_outputs.push_back(x);
             }
+            if (!pk_hidden.empty())
+                pk_hidden[0] = x;
 
             sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".prelude", "x");
             for (int i = 0; i < num_layers; i++) {
@@ -2100,6 +2107,8 @@ namespace LLM {
                     x = ggml_cont(ctx->ggml_ctx, x);
                 }
                 sd::ggml_graph_cut::mark_graph_cut(x, graph_cut_prefix + ".layers." + std::to_string(i), "x");
+                if (!pk_hidden.empty())
+                    pk_hidden[i + 1] = x;
                 if (return_all_hidden_states) {
                     if (i + 1 < num_layers) {
                         intermediate_outputs.push_back(x);
@@ -2110,6 +2119,13 @@ namespace LLM {
             }
 
             auto normed_x = norm == nullptr ? x : norm->forward(ctx, x);
+            if (!pk_hidden.empty()) {
+                pk_hidden[num_layers + 1] = normed_x;
+                auto* result = pk_hidden[h3_pk_taps.front()];
+                for (size_t i = 1; i < h3_pk_taps.size(); ++i)
+                    result = ggml_concat(ctx->ggml_ctx, result, pk_hidden[h3_pk_taps[i]], 0);
+                return result;
+            }
             if (return_all_hidden_states) {
                 intermediate_outputs.push_back(normed_x);
                 x = intermediate_outputs[0];
@@ -2169,6 +2185,10 @@ namespace LLM {
             }
         }
 
+        void set_h3_pk_taps(const std::vector<int>& taps) {
+            std::static_pointer_cast<TextModel>(blocks.at("model"))->h3_pk_taps = taps;
+        }
+
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* input_ids,
                              ggml_tensor* input_pos,
@@ -2219,6 +2239,7 @@ namespace LLM {
         LLMConfig config;
         bool enable_vision;
         LLM model;
+        std::shared_ptr<H3PlatosKey> h3_pk;
 
         std::vector<int> input_pos_vec;
         std::vector<float> attention_mask_vec;
@@ -2481,12 +2502,24 @@ namespace LLM {
             model.init(params_ctx, tensor_storage_map, prefix);
         }
 
+        void configure_h3_pk(const String2TensorStorage& storage, const std::string& path) {
+            if (enable_vision || config.arch != LLMArch::QWEN3_5)
+                throw std::runtime_error("H3 Plato's Key requires a text-only Qwen3.5 donor");
+            std::map<std::string, ggml_tensor*> donor;
+            model.get_param_tensors(donor, "text_encoders.llm");
+            h3_pk = std::make_shared<H3PlatosKey>(params_ctx, storage, donor, config.hidden_size,
+                                                H3PlatosKeySpec::load(path, config.num_layers));
+            model.set_h3_pk_taps(h3_pk->spec.taps);
+        }
+
         std::string get_desc() override {
             return llm_arch_to_str[static_cast<int>(config.arch)];
         }
 
         void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors, const std::string prefix) {
             model.get_param_tensors(tensors, prefix);
+            if (h3_pk)
+                tensors.insert(h3_pk->tensors.begin(), h3_pk->tensors.end());
         }
 
         void get_param_tensor_ops(std::map<ggml_tensor*, enum ggml_op>& tensor_ops) {
@@ -2586,7 +2619,8 @@ namespace LLM {
                                  const std::vector<ImageGrid>& image_grids,
                                  std::set<int> out_layers,
                                  bool return_all_hidden_states           = false,
-                                 const sd::Tensor<int32_t>& position_ids = {}) {
+                                 const sd::Tensor<int32_t>& position_ids = {},
+                                 const sd::Tensor<int32_t>& gather = {}) {
             ggml_cgraph* gf        = new_graph_custom(LLM_GRAPH_SIZE);
             ggml_tensor* input_ids = make_input(input_ids_tensor);
             std::vector<std::pair<int, ggml_tensor*>> image_embeds;
@@ -2662,6 +2696,11 @@ namespace LLM {
             }
 
             auto runner_ctx = get_context();
+            if (h3_pk) {
+                if (runner_ctx.weight_adapter)
+                    throw std::runtime_error("Cannot combine a text-encoder LoRA with H3 Plato's Key");
+                runner_ctx.weight_adapter = h3_pk;
+            }
 
             ggml_tensor* hidden_states = forward(&runner_ctx,
                                                  input_ids,
@@ -2672,6 +2711,8 @@ namespace LLM {
                                                  deepstack_image_embeds,
                                                  out_layers,
                                                  return_all_hidden_states);
+            if (h3_pk)
+                hidden_states = h3_pk->project(compute_ctx, hidden_states, make_optional_input(gather));
 
             ggml_build_forward_expand(gf, hidden_states);
 
@@ -2687,7 +2728,8 @@ namespace LLM {
                                   bool auto_runner_end                               = true,
                                   const DeepStackImageEmbeds& deepstack_image_embeds = {},
                                   const std::vector<ImageGrid>& image_grids          = {},
-                                  const sd::Tensor<int32_t>& position_ids            = {}) {
+                                  const sd::Tensor<int32_t>& position_ids            = {},
+                                  const sd::Tensor<int32_t>& gather                   = {}) {
             auto get_graph = [&]() -> ggml_cgraph* {
                 return build_graph(input_ids,
                                    attention_mask,
@@ -2696,7 +2738,8 @@ namespace LLM {
                                    image_grids,
                                    out_layers,
                                    return_all_hidden_states,
-                                   position_ids);
+                                   position_ids,
+                                   gather);
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, auto_runner_end),
                                                    input_ids.dim() + 1);

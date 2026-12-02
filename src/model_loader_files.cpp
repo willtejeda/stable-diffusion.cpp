@@ -92,8 +92,22 @@ void ModelLoader::rebuild_catalog() {
         for (const auto& file : files_) {
             if (file.scope != FileScope::Catalog)
                 continue;
+            // Qwen3.5 MTP GGUFs put the speculative heads in extra blk.N
+            // groups. Their transformer weights are not part of the text tower.
+            std::vector<std::string> nextn_blocks;
+            if (sd_version_is_minimax_h3(version) && file.prefix == "text_encoders.llm." &&
+                file.tensors.count("blk.0.ssm_a")) {
+                const std::string marker = ".nextn.eh_proj.weight";
+                for (const auto& [name, _] : file.tensors) {
+                    if (starts_with(name, "blk.") && ends_with(name, marker))
+                        nextn_blocks.push_back(file.prefix + name.substr(0, name.size() - marker.size()) + ".");
+                }
+            }
             for (auto& entry : prefixed_tensors(file.tensors, file.prefix)) {
                 TensorStorage tensor            = std::move(entry.second);
+                if (std::any_of(nextn_blocks.begin(), nextn_blocks.end(),
+                                [&](const auto& prefix) { return starts_with(tensor.name, prefix); }))
+                    continue;
                 tensor.name                     = convert_tensor_name(tensor.name, version);
                 tensor_storage_map[tensor.name] = std::move(tensor);
             }

@@ -778,6 +778,14 @@ static std::string tokenizer_lossy_utf8(const std::string& bytes, bool fallback)
     return result;
 }
 
+bool HFTokenizer::decode_piece(int token_id, std::string& text) const {
+    if (impl_->special_ids.count(token_id)) {
+        text = decode_token(token_id);
+        return true;
+    }
+    return decode({token_id}, text);
+}
+
 bool HFTokenizer::decode(const std::vector<int>& ids, std::string& text, std::string* error) const {
     text.clear();
     if (error) {
