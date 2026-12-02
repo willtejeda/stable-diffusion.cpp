@@ -1,7 +1,7 @@
     {{name}}_original = image::to_f32({{name}}, channels = {{channels}})
 {% if capped %}
 {% if rescale %}
-    {{name}}_scaled = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = "lanczos")
+    {{name}}_scaled = tensor::interpolate({{name}}_original, size = [{{width}}, {{height}}], mode = "lanczos", antialias = true)
 {% else %}
     {{name}}_scaled = {{name}}_original
 {% endif %}

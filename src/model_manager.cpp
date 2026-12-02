@@ -1553,12 +1553,10 @@ bool ModelManager::alloc_params_buffers(const std::vector<TensorState*>& states,
                     return false;
                 }
                 ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                auto block              = std::make_unique<ParamsStorageBlock>();
-                block->buffer           = buffer;
-                block->states           = chunk;
-                ParamsStorageBlock* raw = block.get();
-                params_storage_blocks_.push_back(std::move(block));
-                created_storage_blocks.push_back(raw);
+                auto block    = std::make_unique<ParamsStorageBlock>();
+                block->buffer = buffer;
+                block->states = chunk;
+                created_storage_blocks.push_back(store_.add_storage(std::move(block)));
                 return true;
             }
 #endif
