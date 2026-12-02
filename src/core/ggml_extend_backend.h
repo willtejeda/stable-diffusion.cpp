@@ -103,6 +103,7 @@ bool sd_backend_is_amd_vulkan(ggml_backend_dev_t device);
 ggml_backend_buffer_type_t sd_backend_dev_host_buffer_type(ggml_backend_dev_t device);
 bool sd_backend_is_cpu(ggml_backend_t backend);
 bool sd_backend_is_cuda_family(ggml_backend_t backend);
+bool sd_backend_is_cuda_sm60(ggml_backend_t backend);
 bool sd_backend_supports_cuda_mma(ggml_backend_t backend);
 bool sd_backend_supports_hip_mma(ggml_backend_t backend);
 bool sd_backend_supports_conv_implicit_gemm(ggml_backend_t backend, bool conv3d);

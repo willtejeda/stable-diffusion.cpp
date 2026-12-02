@@ -66,6 +66,7 @@ namespace MiniMaxH3 {
         float qk_norm_eps                = 1e-5f;
         float final_norm_eps             = 1e-5f;
         bool two_time                    = false;
+        bool force_proj_prec_f32         = false;
         std::vector<LowRankShape> block_ranks;
 
         bool uses_adaln_curves() const {
@@ -316,19 +317,20 @@ namespace MiniMaxH3 {
                   int64_t heads,
                   int64_t head_dim,
                   float eps,
-                  const LowRankShape& ranks = {})
+                  const LowRankShape& ranks,
+                  bool force_prec_f32)
             : heads(heads), head_dim(head_dim), split_projections(ranks.splits_qkv()) {
             int64_t inner = heads * head_dim;
             if (split_projections) {
-                blocks["q_proj"] = make_linear(hidden_size, inner, ranks.q);
-                blocks["k_proj"] = make_linear(hidden_size, inner, ranks.k);
-                blocks["v_proj"] = make_linear(hidden_size, inner, ranks.v);
+                blocks["q_proj"] = make_linear(hidden_size, inner, ranks.q, force_prec_f32);
+                blocks["k_proj"] = make_linear(hidden_size, inner, ranks.k, force_prec_f32);
+                blocks["v_proj"] = make_linear(hidden_size, inner, ranks.v, force_prec_f32);
             } else {
-                blocks["qkv_proj"] = std::make_shared<Linear>(hidden_size, inner * 3, false);
+                blocks["qkv_proj"] = make_linear(hidden_size, inner * 3, 0, force_prec_f32);
             }
             blocks["q_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
             blocks["k_norm"]   = std::make_shared<RMSNorm>(head_dim, eps);
-            blocks["out_proj"] = make_linear(inner, hidden_size, ranks.out);
+            blocks["out_proj"] = make_linear(inner, hidden_size, ranks.out, force_prec_f32);
         }
 
         ggml_tensor* project_packed_qkv(GGMLRunnerContext* ctx, ggml_tensor* x) {
@@ -477,7 +479,9 @@ namespace MiniMaxH3 {
             blocks["attn"]  = std::make_shared<Attention>(config.hidden_size,
                                                           config.num_attention_heads,
                                                           config.attention_head_dim,
-                                                          config.qk_norm_eps);
+                                                          config.qk_norm_eps,
+                                                          LowRankShape{},
+                                                          config.force_proj_prec_f32);
             blocks["mlp"]   = std::make_shared<MLP>(config.hidden_size, config.ffn_hidden_size);
         }
 
@@ -592,7 +596,8 @@ namespace MiniMaxH3 {
                                                                config.num_attention_heads,
                                                                config.attention_head_dim,
                                                                config.qk_norm_eps,
-                                                               ranks);
+                                                               ranks,
+                                                               config.force_proj_prec_f32);
             blocks["mlp"]        = std::make_shared<MLP>(config.hidden_size,
                                                          config.ffn_hidden_size,
                                                          ranks.fc1,
@@ -739,7 +744,7 @@ namespace MiniMaxH3 {
             if (config.audio_latent_channels > 0) {
                 blocks["audio_patch_proj"] = std::make_shared<Linear>(config.audio_latent_channels, config.hidden_size, true, true);
             }
-            blocks["condition_proj"] = std::make_shared<Linear>(config.text_dim, config.hidden_size, true);
+            blocks["condition_proj"] = std::make_shared<Linear>(config.text_dim, config.hidden_size, true, false, config.force_proj_prec_f32);
             if (!config.uses_adaln_curves()) {
                 blocks["time_embedder"] = std::make_shared<TimeEmbedder>(config.timestep_input_dim,
                                                                          config.time_embed_hidden_size,
@@ -1254,13 +1259,20 @@ namespace MiniMaxH3 {
         sd::Tensor<int32_t> curve_upper_index_input_cache;
         sd::Tensor<float> curve_fraction_input_cache;
 
+        static Config make_config(ggml_backend_t backend, const String2TensorStorage& tensors, const std::string& prefix) {
+            Config config = Config::detect_from_weights(tensors, prefix);
+            // H3-Image reference edits can overflow FP16 projection accumulation on sm_60.
+            config.force_proj_prec_f32 = config.pdd_num_inference_steps > 1 && sd_backend_is_cuda_sm60(backend);
+            return config;
+        }
+
         MiniMaxH3Runner(ggml_backend_t backend,
                         const String2TensorStorage& tensors,
                         const std::string& prefix                           = "model.diffusion_model",
                         std::shared_ptr<RunnerWeightManager> weight_manager = nullptr,
                         const char* model_args                              = nullptr)
             : DiffusionModelRunner(backend, prefix, weight_manager),
-              config(Config::detect_from_weights(tensors, prefix)),
+              config(make_config(backend, tensors, prefix)),
               model(config) {
             float head_chunk_budget_gib = DEFAULT_ATTN_CHUNK_BUDGET_GIB;
             for (const auto& [key, value] : parse_key_value_args(model_args, "model arg")) {

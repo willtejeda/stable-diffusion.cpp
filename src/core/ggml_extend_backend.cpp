@@ -504,6 +504,34 @@ bool sd_backend_is_cpu(ggml_backend_t backend) {
     return it->second;
 }
 
+#ifdef SD_USE_CUDA
+static int cuda_device_arch(ggml_backend_dev_t dev) {
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    CUdevice device;
+    int major = 0, minor = 0;
+    if (props.device_id == nullptr || cuInit(0) != CUDA_SUCCESS ||
+        cuDeviceGetByPCIBusId(&device, props.device_id) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS) {
+        return 0;
+    }
+    return 100 * major + 10 * minor;
+}
+#endif
+
+bool sd_backend_is_cuda_sm60(ggml_backend_t backend) {
+#ifdef SD_USE_CUDA
+    if (sd_backend_is(backend, "CUDA")) {
+        auto dev = ggml_backend_get_device(backend);
+        return dev != nullptr && cuda_device_arch(dev) == 600;
+    }
+#else
+    (void)backend;
+#endif
+    return false;
+}
+
 static int cuda_compiled_arch(ggml_backend_t backend) {
 #ifdef SD_USE_CUDA
     if (!sd_backend_is(backend, "CUDA")) {
@@ -521,14 +549,8 @@ static int cuda_compiled_arch(ggml_backend_t backend) {
         return it->second;
     }
     const int arch = [&]() {
-        ggml_backend_dev_props props{};
-        ggml_backend_dev_get_props(dev, &props);
-        CUdevice device;
-        int major = 0, minor = 0;
-        if (props.device_id == nullptr || cuInit(0) != CUDA_SUCCESS ||
-            cuDeviceGetByPCIBusId(&device, props.device_id) != CUDA_SUCCESS ||
-            cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, device) != CUDA_SUCCESS ||
-            cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device) != CUDA_SUCCESS) {
+        const int cc = cuda_device_arch(dev);
+        if (cc == 0) {
             return 0;
         }
         auto reg          = ggml_backend_dev_backend_reg(dev);
@@ -538,7 +560,6 @@ static int cuda_compiled_arch(ggml_backend_t backend) {
             return 0;
         }
         // Match ggml's highest compiled architecture for this device, including PTX fallback.
-        const int cc      = 100 * major + 10 * minor;
         int compiled_arch = 0;
         for (auto feature = get_features(reg); feature != nullptr && feature->name != nullptr; ++feature) {
             if (std::strcmp(feature->name, "ARCHS") != 0 || feature->value == nullptr) {
