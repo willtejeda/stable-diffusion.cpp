@@ -1,9 +1,11 @@
+#ifndef SD_USE_UPSTREAM_GGML
 #include "core/tensor_split.h"
 
 #include <cstdlib>
 #include <mutex>
 #include <regex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -51,7 +53,6 @@ namespace {
     }
 
     std::mutex g_mutex;
-    std::unordered_set<ggml_backend_t> g_tensor_split_backends;
     std::unordered_set<ggml_backend_t> g_sequence_split_backends;
 
     ggml_backend_meta_split_state mirrored() {
@@ -148,12 +149,9 @@ ggml_backend_t sd_tensor_split_backend_init(const std::vector<ggml_backend_dev_t
         return nullptr;
     }
     ggml_backend_t backend = ggml_backend_dev_init(meta, nullptr);
-    if (backend != nullptr) {
+    if (backend != nullptr && ctx->sequence) {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_tensor_split_backends.insert(backend);
-        if (ctx->sequence) {
-            g_sequence_split_backends.insert(backend);
-        }
+        g_sequence_split_backends.insert(backend);
     }
     // sd.cpp's fused RoPE and modulate work row by row: under a sequence split they run on each card's tokens
     static std::once_flag row_local_once;
@@ -178,8 +176,7 @@ bool sd_backend_is_tensor_split(ggml_backend_t backend) {
     if (no_ext_ops) {
         return true;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return g_tensor_split_backends.count(backend) != 0;
+    return sd_buft_is_tensor_split(ggml_backend_get_default_buffer_type(backend));
 }
 
 bool sd_buft_is_tensor_split(ggml_backend_buffer_type_t buft) {
@@ -195,10 +192,10 @@ bool sd_buft_is_tensor_split(ggml_backend_buffer_type_t buft) {
 }
 
 namespace {
+    using IndexTable = std::tuple<ggml_tensor*, ggml_backend_buffer_t, ggml_context*>;
     struct IndexTableCache {
         std::mutex mutex;
-        std::unordered_map<ggml_backend_t, std::unordered_map<std::string, ggml_tensor*>> tables;
-        std::vector<ggml_context*> contexts;  // kept for the life of the process, like the tables
+        std::unordered_map<ggml_backend_t, std::unordered_map<std::string, IndexTable>> tables;
     };
 
     IndexTableCache& index_table_cache() {
@@ -209,7 +206,7 @@ namespace {
     // A static I32 table 0..n-1 named sd_tensor_split.<kind>.<n> in a weights-like buffer of a tensor-split backend:
     // the split callback places each card's part of the indices on that card. Cached per backend, kind and n.
     ggml_tensor* index_table(ggml_backend_t backend, const char* kind, int64_t n) {
-        if (!sd_backend_is_tensor_split(backend) || n <= 0) {
+        if (backend == nullptr || n <= 0 || !sd_buft_is_tensor_split(ggml_backend_get_default_buffer_type(backend))) {
             return nullptr;
         }
         const std::string name = std::string("sd_tensor_split.") + kind + "." + std::to_string(n);
@@ -218,7 +215,7 @@ namespace {
         auto& tables = cache.tables[backend];
         auto it      = tables.find(name);
         if (it != tables.end()) {
-            return it->second;
+            return std::get<0>(it->second);
         }
         ggml_init_params params = {ggml_tensor_overhead() * 2, nullptr, true};
         ggml_context* ctx       = ggml_init(params);
@@ -238,11 +235,30 @@ namespace {
             values[static_cast<size_t>(i)] = static_cast<int32_t>(i);
         }
         ggml_backend_tensor_set(table, values.data(), 0, values.size() * sizeof(int32_t));
-        cache.contexts.push_back(ctx);
-        tables[name] = table;
+        tables.emplace(name, IndexTable{table, buffer, ctx});
         return table;
     }
 }  // namespace
+
+void sd_tensor_split_release(ggml_backend_t backend) {
+    if (!backend || !sd_buft_is_tensor_split(ggml_backend_get_default_buffer_type(backend))) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        g_sequence_split_backends.erase(backend);
+    }
+    auto& cache = index_table_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto tables = cache.tables.find(backend);
+    if (tables != cache.tables.end()) {
+        for (const auto& entry : tables->second) {
+            ggml_backend_buffer_free(std::get<1>(entry.second));
+            ggml_free(std::get<2>(entry.second));
+        }
+        cache.tables.erase(tables);
+    }
+}
 
 ggml_tensor* sd_tensor_split_feature_index(ggml_backend_t backend, int64_t n) {
     return index_table(backend, "features", n);
@@ -265,7 +281,7 @@ ggml_tensor* sd_tensor_split_select_features(ggml_context* ctx, ggml_backend_t b
 
 std::vector<ggml_backend_t> sd_tensor_split_card_backends(ggml_backend_t meta) {
     std::vector<ggml_backend_t> cards;
-    if (!sd_backend_is_tensor_split(meta)) {
+    if (!meta || !sd_buft_is_tensor_split(ggml_backend_get_default_buffer_type(meta))) {
         return cards;
     }
     for (size_t i = 0; i < ggml_backend_meta_n_backends(meta); i++) {
@@ -302,3 +318,18 @@ ggml_tensor* sd_seq_gather(ggml_context* ctx, ggml_backend_t backend, ggml_tenso
     }
     return ggml_backend_meta_all_gather(ctx, ggml_is_contiguous(x) ? x : ggml_cont(ctx, x));
 }
+
+#else
+#include "core/tensor_split.h"
+bool sd_backend_is_sequence_split(ggml_backend_t) { return false; }
+bool sd_backend_is_tensor_split(ggml_backend_t) { return false; }
+bool sd_buft_is_tensor_split(ggml_backend_buffer_type_t) { return false; }
+bool sd_tensor_split_attention_enabled() { return false; }
+ggml_tensor* sd_seq_split(ggml_context*, ggml_backend_t, ggml_tensor* x, int64_t) { return x; }
+ggml_tensor* sd_seq_gather(ggml_context*, ggml_backend_t, ggml_tensor* x) { return x; }
+std::vector<ggml_backend_t> sd_tensor_split_card_backends(ggml_backend_t) { return {}; }
+ggml_backend_t sd_tensor_split_backend_init(const std::vector<ggml_backend_dev_t>&, SDTensorSplitContext*) { return nullptr; }
+void sd_tensor_split_release(ggml_backend_t) {}
+ggml_tensor* sd_tensor_split_feature_index(ggml_backend_t, int64_t) { return nullptr; }
+ggml_tensor* sd_tensor_split_select_features(ggml_context*, ggml_backend_t, ggml_tensor* x) { return x; }
+#endif

@@ -2,34 +2,12 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "model/diffusion/flux3.hpp"
 
-// Keep this test runnable before the sequence implementation is present.
-template <typename T, typename = void>
-struct has_sequence : std::false_type {};
-template <typename T>
-struct has_sequence<T, std::void_t<decltype(std::declval<T&>().forward_sequence(
-    std::declval<GGMLRunnerContext*>(), std::declval<ggml_tensor*>(), std::declval<ggml_tensor*>(),
-    std::declval<const Flux::ModulationOut&>(), std::declval<const Flux::ModulationOut&>(),
-    std::declval<ggml_tensor*>(), std::declval<ggml_tensor*>(), std::declval<ggml_tensor*>()))>> : std::true_type {};
-
-template <typename T>
-static std::pair<ggml_tensor*, ggml_tensor*> sequence(
-    T& block, GGMLRunnerContext* runner, ggml_tensor* img, ggml_tensor* txt,
-    const Flux::ModulationOut& im, const Flux::ModulationOut& tm,
-    ggml_tensor* local_pe, ggml_tensor* img_pe, ggml_tensor* txt_pe) {
-    if constexpr (has_sequence<T>::value) {
-        return block.forward_sequence(runner, img, txt, im, tm, local_pe, img_pe, txt_pe);
-    } else {
-        return {nullptr, nullptr};
-    }
-}
-
-static std::vector<float> run(bool split, bool gpu) {
+static std::vector<float> run(bool split, bool gpu, bool fused_qkv) {
     auto single = gpu ? ggml_backend_init_by_name("CUDA0", nullptr) : sd_backend_cpu_init();
     GGML_ASSERT(single != nullptr);
     if (!gpu) sd_backend_cpu_set_n_threads(single, 1);
@@ -45,6 +23,7 @@ static std::vector<float> run(bool split, bool gpu) {
     config.hidden_size = dim;
     config.heads = dim / head;
     config.mlp_dim = 48;
+    config.fused_qkv = fused_qkv;
     Flux3::Block img_block(config), txt_block(config), joint_block(config);
     std::map<std::string, ggml_tensor*> weights;
     for (auto entry : {std::make_pair(&img_block, "image."), std::make_pair(&txt_block, "text."),
@@ -84,18 +63,18 @@ static std::vector<float> run(bool split, bool gpu) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    runner.flash_attn_enabled = true;
+    runner.attn_type = SDAttentionType::FLASH;
     auto graph = ggml_new_graph_custom(ctx, 8192, false);
     runner.graph = graph;
-    auto img_pe = ggml_ext_slice(ctx, pe, 3, 0, image_tokens);
-    auto txt_pe = ggml_ext_slice(ctx, pe, 3, image_tokens, image_tokens + text_tokens);
+    auto img_pe = ggml_ext_slice(&runner, pe, 3, 0, image_tokens, false);
+    auto txt_pe = ggml_ext_slice(&runner, pe, 3, image_tokens, image_tokens + text_tokens, false);
     ggml_tensor *out_img, *out_txt;
     if (split) {
         img = sd_seq_split(ctx, backend, img, image_tokens);
         auto local_pe = sd_seq_split(ctx, backend, img_pe, image_tokens);
-        img = sequence(img_block, &runner, img, nullptr, im, tm, local_pe, img_pe, nullptr).first;
+        img = img_block.forward_sequence(&runner, img, nullptr, im, tm, local_pe, img_pe, nullptr).first;
         txt = txt_block.forward(&runner, txt, txt_pe, {tm}, {text_tokens});
-        auto result = sequence(joint_block, &runner, img, txt, im, tm, local_pe, img_pe, txt_pe);
+        auto result = joint_block.forward_sequence(&runner, img, txt, im, tm, local_pe, img_pe, txt_pe);
         out_img = sd_seq_gather(ctx, backend, result.first);
         out_txt = result.second;
     } else {
@@ -123,18 +102,19 @@ static std::vector<float> run(bool split, bool gpu) {
 }
 
 int main(int argc, char** argv) {
-    if (!has_sequence<Flux3::Block>::value) {
-        std::fprintf(stderr, "FLUX3 Block::forward_sequence is not implemented\n");
-        return 1;
-    }
     const bool gpu = argc == 2 && std::string(argv[1]) == "--cuda";
-    auto reference = run(false, gpu);
-    auto split = run(true, gpu);
-    float max_error = 0.f;
-    for (size_t i = 0; i < reference.size(); ++i) {
-        if (!std::isfinite(reference[i]) || !std::isfinite(split[i])) return 1;
-        max_error = std::max(max_error, std::abs(reference[i] - split[i]));
+    for (bool fused_qkv : {false, true}) {
+        auto reference = run(false, gpu, fused_qkv);
+        auto split = run(true, gpu, fused_qkv);
+        if (reference.size() != split.size()) return 1;
+        float max_error = 0.f;
+        for (size_t i = 0; i < reference.size(); ++i) {
+            if (!std::isfinite(reference[i]) || !std::isfinite(split[i])) return 1;
+            max_error = std::max(max_error, std::abs(reference[i] - split[i]));
+        }
+        std::printf("FLUX3 %s QKV whole vs sequence: max absolute error %.9g\n",
+                    fused_qkv ? "fused" : "separate", max_error);
+        if (max_error > 0.002f) return 2;
     }
-    std::printf("FLUX3 early and joint blocks whole vs sequence: max absolute error %.9g\n", max_error);
-    return max_error > 0.002f ? 2 : 0;
+    return 0;
 }

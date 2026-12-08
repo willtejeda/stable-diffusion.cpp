@@ -38,13 +38,18 @@ ggml_tensor* sd_seq_gather(ggml_context* ctx, ggml_backend_t backend, ggml_tenso
 bool sd_tensor_split_attention_enabled();
 
 // The meta device's split callback (ggml_backend_meta_get_split_state_t).
+#ifndef SD_USE_UPSTREAM_GGML
 ggml_backend_meta_split_state sd_tensor_split_state(const ggml_tensor* tensor, void* userdata);
+#endif
 
 // A meta backend's per-card backends (owned by it).
 std::vector<ggml_backend_t> sd_tensor_split_card_backends(ggml_backend_t meta);
 
 // A meta backend over devices, or nullptr. ctx must outlive the backend.
 ggml_backend_t sd_tensor_split_backend_init(const std::vector<ggml_backend_dev_t>& devices, SDTensorSplitContext* ctx);
+
+// Release this backend's split metadata and index buffers before freeing the backend.
+void sd_tensor_split_release(ggml_backend_t backend);
 
 // True for a backend made by sd_tensor_split_backend_init(): model code must not emit sd.cpp's fused extension ops
 // for it (the meta backend cannot split an op it does not know).

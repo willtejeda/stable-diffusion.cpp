@@ -1,6 +1,8 @@
 #ifndef __SD_MODEL_DIFFUSION_FLUX3_HPP__
 #define __SD_MODEL_DIFFUSION_FLUX3_HPP__
 
+#include <array>
+
 #include "core/pe_cache.h"
 #include "model/diffusion/flux.hpp"
 
@@ -15,6 +17,7 @@ namespace Flux3 {
         int depth           = 5;
         int single_depth    = 28;
         bool flow_map       = false;
+        bool fused_qkv      = false;
 
         static Flux3Config detect_from_weights(const String2TensorStorage& tensors, const std::string& prefix) {
             Flux3Config config;
@@ -27,12 +30,14 @@ namespace Flux3 {
                 std::string key = name.substr(prefix.size() + 1);
                 if (key == "txt_in.weight") {
                     detected           = true;
-                    config.context_dim = tensor.ne[0];
+                    config.context_dim = tensor.logical_ne0();
                     config.hidden_size = tensor.ne[1];
                 } else if (key == "emb_in.image.weight") {
-                    config.channels = tensor.ne[0];
+                    config.channels = tensor.logical_ne0();
                 } else if (key == "single_blocks.0.mlp_out.weight") {
-                    config.mlp_dim = tensor.ne[0];
+                    config.mlp_dim = tensor.logical_ne0();
+                } else if (key == "single_blocks.0.qkv.weight") {
+                    config.fused_qkv = true;
                 } else if (key == "ref_time_in.in_layer.weight") {
                     config.flow_map = true;
                 }
@@ -62,19 +67,42 @@ namespace Flux3 {
 
     struct Block : public GGMLBlock {
         int heads;
+        bool fused_qkv;
 
         Block(const Flux3Config& config)
-            : heads(config.heads) {
-            for (const auto* name : {"q_proj", "k_proj", "v_proj", "attn_out"}) {
-                blocks[name] = std::make_shared<Linear>(config.hidden_size, config.hidden_size, false);
+            : heads(config.heads), fused_qkv(config.fused_qkv) {
+            if (fused_qkv) {
+                blocks["qkv"] = std::make_shared<Linear>(config.hidden_size, 3 * config.hidden_size, false);
+            } else {
+                for (const auto* name : {"q_proj", "k_proj", "v_proj"}) {
+                    blocks[name] = std::make_shared<Linear>(config.hidden_size, config.hidden_size, false);
+                }
             }
-            blocks["mlp_in"]  = std::make_shared<Linear>(config.hidden_size, 2 * config.mlp_dim, false);
-            blocks["mlp_out"] = std::make_shared<Linear>(config.mlp_dim, config.hidden_size, false);
-            blocks["norm"]    = std::make_shared<Flux::QKNorm>(config.hidden_size / heads);
+            blocks["attn_out"] = std::make_shared<Linear>(config.hidden_size, config.hidden_size, false);
+            blocks["mlp_in"]   = std::make_shared<Linear>(config.hidden_size, 2 * config.mlp_dim, false);
+            blocks["mlp_out"]  = std::make_shared<Linear>(config.mlp_dim, config.hidden_size, false);
+            blocks["norm"]     = std::make_shared<Flux::QKNorm>(config.hidden_size / heads);
         }
 
         ggml_tensor* linear(GGMLRunnerContext* ctx, const std::string& name, ggml_tensor* x) {
             return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, x);
+        }
+
+        std::array<ggml_tensor*, 3> project_qkv(GGMLRunnerContext* ctx, ggml_tensor* x) {
+            auto gc = ctx->ggml_ctx;
+            const int64_t head_dim = x->ne[0] / heads;
+            if (fused_qkv) {
+                auto qkv = linear(ctx, "qkv", x);
+                auto select = [&](int i) {
+                    return ggml_view_4d(gc, qkv, head_dim, heads, qkv->ne[1], qkv->ne[2],
+                                        head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * x->ne[0] * qkv->nb[0]);
+                };
+                return {select(0), select(1), select(2)};
+            }
+            auto reshape = [&](ggml_tensor* projected) {
+                return ggml_reshape_4d(gc, projected, head_dim, heads, projected->ne[1], projected->ne[2]);
+            };
+            return {reshape(linear(ctx, "q_proj", x)), reshape(linear(ctx, "k_proj", x)), reshape(linear(ctx, "v_proj", x))};
         }
 
         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<Flux::ModulationOut>& mods, const std::vector<int64_t>& lengths) {
@@ -87,15 +115,12 @@ namespace Flux3 {
                 x_mod     = x_mod ? ggml_concat(gc, x_mod, part, 1) : part;
                 offset += lengths[i];
             }
-            auto split = [&](ggml_tensor* v) {
-                return ggml_reshape_4d(gc, v, x->ne[0] / heads, heads, x->ne[1], x->ne[2]);
-            };
+            auto [q, k, v] = project_qkv(ctx, x_mod);
             auto norm        = std::dynamic_pointer_cast<Flux::QKNorm>(blocks["norm"]);
-            auto q           = norm->query_norm(ctx, split(linear(ctx, "q_proj", x_mod)));
-            auto k           = norm->key_norm(ctx, split(linear(ctx, "k_proj", x_mod)));
-            auto v           = split(linear(ctx, "v_proj", x_mod));
+            q                = norm->query_norm(ctx, q);
+            k                = norm->key_norm(ctx, k);
             auto attn        = Rope::attention(ctx, q, k, v, pe, nullptr);
-            auto mlp         = ggml_ext_silu_act(gc, linear(ctx, "mlp_in", x_mod));
+            auto mlp         = ggml_ext_silu_act(ctx, linear(ctx, "mlp_in", x_mod));
             auto update      = ggml_add(gc, linear(ctx, "attn_out", attn), linear(ctx, "mlp_out", mlp));
             ggml_tensor* out = nullptr;
             offset           = 0;
@@ -119,17 +144,16 @@ namespace Flux3 {
             auto norm = std::dynamic_pointer_cast<Flux::QKNorm>(blocks["norm"]);
             auto prepare = [&](ggml_tensor* x, const Flux::ModulationOut& mod) {
                 auto xm = Flux::modulate(ctx, ggml_norm(gc, x, 1e-6f), mod.shift, mod.scale);
-                auto split = [&](ggml_tensor* v) {
-                    return ggml_reshape_4d(gc, v, x->ne[0] / heads, heads, x->ne[1], x->ne[2]);
-                };
-                return Stream{x, xm,
-                              norm->query_norm(ctx, split(linear(ctx, "q_proj", xm))),
-                              norm->key_norm(ctx, split(linear(ctx, "k_proj", xm))),
-                              split(linear(ctx, "v_proj", xm))};
+                auto [q, k, v] = project_qkv(ctx, xm);
+                return Stream{x, xm, norm->query_norm(ctx, q), norm->key_norm(ctx, k), v};
             };
             auto image_stream = prepare(image, image_mod);
             auto image_k = ggml_cast(gc, sd_seq_gather(gc, ctx->backend, ggml_cast(gc, image_stream.k, GGML_TYPE_F16)), GGML_TYPE_F32);
             auto image_v = sd_seq_gather(gc, ctx->backend, ggml_cast(gc, image_stream.v, GGML_TYPE_F16));
+            const bool scale_kv = ctx->attn_scale > 0.f && ctx->attn_scale != 1.f;
+            if (scale_kv) {
+                image_v = ggml_cast(gc, image_v, GGML_TYPE_F32);
+            }
             auto image_q = Rope::apply_rope(ctx, image_stream.q, local_image_pe);
             image_k = Rope::apply_rope(ctx, image_k, image_pe);
             ggml_tensor* keys = image_k;
@@ -141,11 +165,12 @@ namespace Flux3 {
                 text_q = Rope::apply_rope(ctx, text_stream.q, text_pe);
                 auto text_k = Rope::apply_rope(ctx, text_stream.k, text_pe);
                 keys = ggml_concat(gc, image_k, text_k, 1);
-                values = ggml_concat(gc, image_v, ggml_cast(gc, text_stream.v, GGML_TYPE_F16), 2);
+                auto text_v = scale_kv ? text_stream.v : ggml_cast(gc, text_stream.v, GGML_TYPE_F16);
+                values = ggml_concat(gc, image_v, text_v, 2);
             }
             auto finish = [&](const Stream& stream, ggml_tensor* q, const Flux::ModulationOut& mod) {
-                auto attn = ggml_ext_attention_ext(ctx, q, keys, values, heads, nullptr, true, ctx->flash_attn_enabled, 1.f);
-                auto mlp = ggml_ext_silu_act(gc, linear(ctx, "mlp_in", stream.modulated));
+                auto attn = ggml_ext_attention_ext(ctx, q, keys, values, heads, nullptr, true, ctx->attn_type);
+                auto mlp = ggml_ext_silu_act(ctx, linear(ctx, "mlp_in", stream.modulated));
                 auto update = ggml_add(gc, linear(ctx, "attn_out", attn), linear(ctx, "mlp_out", mlp));
                 return ggml_add(gc, stream.x, ggml_mul(gc, update, mod.gate));
             };
@@ -186,11 +211,11 @@ namespace Flux3 {
             auto gc             = ctx->ggml_ctx;
             const int64_t width = image->ne[0], height = image->ne[1];
             auto time_in   = std::dynamic_pointer_cast<Flux::MLPEmbedder>(blocks["time_in"]);
-            auto image_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(gc, timestep, 256, 10000, 1000.f));
-            auto clean_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(gc, zero, 256, 10000, 1000.f));
+            auto image_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx, timestep, 256, 10000, 1000.f));
+            auto clean_vec = time_in->forward(ctx, ggml_ext_timestep_embedding(ctx, zero, 256, 10000, 1000.f));
             if (config.flow_map) {
                 auto ref_time = std::dynamic_pointer_cast<Flux::MLPEmbedder>(blocks["ref_time_in"]);
-                auto ref_vec  = ref_time->forward(ctx, ggml_ext_timestep_embedding(gc, target, 256, 10000, 1000.f));
+                auto ref_vec  = ref_time->forward(ctx, ggml_ext_timestep_embedding(ctx, target, 256, 10000, 1000.f));
                 image_vec     = ggml_add(gc, image_vec, ref_vec);
                 clean_vec     = ggml_add(gc, clean_vec, ref_vec);
             }
@@ -199,10 +224,10 @@ namespace Flux3 {
             if (!reference && sd_backend_is_sequence_split(ctx->backend) &&
                 image->ne[3] == 1 && text->ne[2] == 1 && width * height >= 2) {
                 const int64_t tokens = width * height;
-                auto image_pe = ggml_ext_slice(gc, pe, 3, 0, tokens);
-                auto text_pe = ggml_ext_slice(gc, pe, 3, tokens, pe->ne[3]);
+                auto image_pe = ggml_ext_slice(ctx, pe, 3, 0, tokens, false);
+                auto text_pe = ggml_ext_slice(ctx, pe, 3, tokens, pe->ne[3], false);
                 auto local_pe = sd_seq_split(gc, ctx->backend, image_pe, tokens);
-                auto img = std::dynamic_pointer_cast<Linear>(blocks["emb_in.image"])->forward(ctx, DiT::patchify(gc, image, 1, 1));
+                auto img = std::dynamic_pointer_cast<Linear>(blocks["emb_in.image"])->forward(ctx, DiT::patchify(ctx, image, 1, 1));
                 auto txt = std::dynamic_pointer_cast<Linear>(blocks["txt_in"])->forward(ctx, text);
                 img = sd_seq_split(gc, ctx->backend, img, tokens);
                 auto modulation = [&](const std::string& stage, const std::string& mode, ggml_tensor* vec) {
@@ -226,10 +251,10 @@ namespace Flux3 {
                 }
                 auto out = std::dynamic_pointer_cast<Flux::LastLayer>(blocks["final_layer.image"])->forward(ctx, img, image_vec);
                 out = sd_seq_gather(gc, ctx->backend, out);
-                return DiT::unpatchify(gc, out, height, width, 1, 1);
+                return DiT::unpatchify(ctx, out, height, width, 1, 1);
             }
             std::vector<std::string> modes{"image"};
-            std::vector<ggml_tensor*> inputs{DiT::patchify(gc, image, 1, 1)};
+            std::vector<ggml_tensor*> inputs{DiT::patchify(ctx, image, 1, 1)};
             if (reference) {
                 modes.push_back("image_cond");
                 inputs.push_back(reference);
@@ -264,7 +289,7 @@ namespace Flux3 {
                 sd::ggml_graph_cut::mark_graph_cut(joint, "flux3.single_blocks." + std::to_string(i), "joint");
             }
             auto out = std::dynamic_pointer_cast<Flux::LastLayer>(blocks["final_layer.image"])->forward(ctx, token_slice(gc, joint, 0, lengths[0]), image_vec);
-            return DiT::unpatchify(gc, out, height, width, 1, 1);
+            return DiT::unpatchify(ctx, out, height, width, 1, 1);
         }
     };
 
@@ -287,7 +312,7 @@ namespace Flux3 {
         }
 
         sd::Tensor<float> compute(int n_threads, const DiffusionParams& params) override {
-            if (params.ref_latents && params.ref_image_params.pass_to_dit && params.ref_latents->size() > 10) {
+            if (params.ref_latents && params.ref_latents->size() > 10) {
                 LOG_ERROR("FLUX.3 supports at most 10 reference images");
                 return {};
             }
@@ -295,23 +320,24 @@ namespace Flux3 {
             GGML_ASSERT(params.x && params.context && params.timesteps);
             GGML_ASSERT(!config.flow_map || extra->target_timestep);
             auto get_graph = [&]() {
-                auto gf   = new_graph_custom(FLUX_GRAPH_SIZE);
-                auto x    = make_input(*params.x);
-                auto text = make_input(*params.context);
+                auto gf         = new_graph_custom(FLUX_GRAPH_SIZE);
+                auto runner_ctx = get_context();
+                auto x          = make_input(*params.x);
+                auto text       = make_input(*params.context);
                 GGML_ASSERT(x->ne[3] == 1 && text->ne[2] == 1);
                 std::vector<ggml_tensor*> refs;
                 ggml_tensor* references = nullptr;
-                if (params.ref_latents && params.ref_image_params.pass_to_dit) {
+                if (params.ref_latents) {
                     for (const auto& ref : *params.ref_latents) {
                         auto r = make_input(ref);
                         refs.push_back(r);
-                        r          = DiT::patchify(compute_ctx, r, 1, 1);
+                        r          = DiT::patchify(&runner_ctx, r, 1, 1);
                         references = references ? ggml_concat(compute_ctx, references, r, 1) : r;
                     }
                 }
                 sd::PECacheKey pe_key("flux3.pe");
                 pe_key.add_shape(x).add_shape(text).add_shapes(refs).add(circular_x_enabled).add(circular_y_enabled);
-                auto pe         = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+                auto pe  = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                     Rope::Embedding embedding;
                     auto append_image = [&](int64_t w, int64_t h, float index) {
                         embedding.positions.append_image(static_cast<int>(h), static_cast<int>(w), 1, 0.5f, 0.5f);
@@ -334,9 +360,8 @@ namespace Flux3 {
                     const int64_t tokens = static_cast<int64_t>(values.size() / 256);
                     return sd::Tensor<float>({2, 2, 64, tokens}, std::move(values));
                 }));
-                auto runner_ctx = get_context();
-                auto out        = model.forward(&runner_ctx, x, text, references, make_input(*params.timesteps), make_input(zero),
-                                                config.flow_map ? make_input(*extra->target_timestep) : nullptr, pe);
+                auto out = model.forward(&runner_ctx, x, text, references, make_input(*params.timesteps), make_input(zero),
+                                         config.flow_map ? make_input(*extra->target_timestep) : nullptr, pe);
                 ggml_build_forward_expand(gf, out);
                 return gf;
             };

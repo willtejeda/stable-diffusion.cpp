@@ -2,13 +2,13 @@
 #define __SD_MODEL_DIFFUSION_MOSS_IMAGE_HPP__
 
 #include <algorithm>
-#include <array>
 #include <cinttypes>
+#include <stdexcept>
+
 #include "core/pe_cache.h"
 
 #include "model/common/ggml_block.hpp"
 #include "model/common/rope.hpp"
-#include "model/diffusion/dit.hpp"
 #include "model/diffusion/model.hpp"
 #include "model_loader.h"
 
@@ -31,16 +31,16 @@ namespace MOSSImage {
                 }
                 auto key = name.substr(prefix.size() + 1);
                 if (key == "video_embedder.weight") {
-                    config.channels = tensor.ne[0];
+                    config.channels = tensor.logical_ne0();
                     config.dim      = tensor.ne[1];
                 } else if (key == "text_embedder.proj.weight") {
-                    config.text_dim = tensor.ne[0];
+                    config.text_dim = tensor.logical_ne0();
                 } else if (key == "layers.0.proj.ffn_down.weight") {
-                    config.ffn_dim = tensor.ne[0];
+                    config.ffn_dim = tensor.logical_ne0();
                 } else if (key == "layers.0.q_norm.weight") {
                     config.head_dim = tensor.ne[0];
                 } else if (key == "time_embedding.0.weight") {
-                    config.freq_dim = tensor.ne[0];
+                    config.freq_dim = tensor.logical_ne0();
                 }
                 if (starts_with(key, "layers.")) {
                     depth = std::max<int64_t>(depth, std::stoi(key.substr(7)) + 1);
@@ -54,13 +54,6 @@ namespace MOSSImage {
             return config;
         }
     };
-
-    inline ggml_tensor* situ(ggml_context* c, ggml_tensor* hidden, ggml_tensor* gate) {
-        auto a = ggml_scale(c, ggml_tanh(c, ggml_scale(c, gate, 0.25f)), 4.f);
-        a      = ggml_mul(c, a, ggml_sigmoid(c, gate));
-        auto b = ggml_scale(c, ggml_tanh(c, ggml_scale(c, hidden, 1.f / 25.f)), 25.f);
-        return ggml_mul(c, a, b);
-    }
 
     struct TextBlock : public GGMLBlock {
         MOSSImageConfig config;
@@ -85,7 +78,8 @@ namespace MOSSImage {
             auto y      = norm("norm1", x);
             auto qkv    = linear("qkv", y);
             auto split  = [&](int i) {
-                return ggml_reshape_4d(c, ggml_ext_slice(c, qkv, 0, i * config.dim, (i + 1) * config.dim), config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2]);
+                // q/k feed rms_norm and v a permuted copy, which read these strided views in place.
+                return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2], config.head_dim * qkv->nb[0], qkv->nb[1], qkv->nb[2], i * config.dim * qkv->nb[0]);
             };
             auto q = norm("q_norm", split(0));
             auto k = norm("k_norm", split(1));
@@ -94,11 +88,31 @@ namespace MOSSImage {
             y      = linear("proj", y);
             x      = ggml_add(c, x, y);
             y      = norm("norm2", x);
-            y      = situ(c, linear("ffn_up", y), linear("ffn_gate", y));
+            y      = ggml_ext_situ(ctx, linear("ffn_up", y), linear("ffn_gate", y));
             y      = linear("ffn_down", y);
             return ggml_add(c, x, y);
         }
     };
+
+    static ggml_tensor* attend(GGMLRunnerContext* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v, ggml_tensor* pe, int64_t ref_start) {
+        const int64_t tokens = q->ne[2];
+        if (ref_start == tokens) {
+            return Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
+        }
+
+        const int64_t heads = q->ne[1];
+        q                   = Rope::apply_rope(ctx, q, pe, false);
+        k                   = Rope::apply_rope(ctx, k, pe, false);
+        // Image and text queries see the whole sequence. Reference queries see only references.
+        auto attention = [&](ggml_tensor* query, ggml_tensor* key, ggml_tensor* value) {
+            return ggml_ext_attention_ext(ctx, query, key, value, heads, nullptr, true, ctx->attn_type);
+        };
+        auto body = attention(ggml_ext_slice(ctx, q, 1, 0, ref_start, false), k, v);
+        auto refs = attention(ggml_ext_slice(ctx, q, 1, ref_start, tokens, false),
+                              ggml_ext_slice(ctx, k, 1, ref_start, tokens, false),
+                              ggml_ext_slice(ctx, v, 2, ref_start, tokens, false));
+        return ggml_concat(ctx->ggml_ctx, body, refs, 1);
+    }
 
     struct Block : public GGMLBlock {
         MOSSImageConfig config;
@@ -115,13 +129,12 @@ namespace MOSSImage {
             blocks["proj.ffn_down"]    = std::make_shared<Linear>(config.ffn_dim, config.dim, false);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::array<ggml_tensor*, 6>& mod) {
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* pe, const std::vector<ggml_tensor*>& mod, int64_t ref_start) {
             auto c      = ctx->ggml_ctx;
             auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
             auto norm   = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
-            auto part   = [&](int i) { return mod[i]; };
             auto y      = norm("norm1", x);
-            y           = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(1))), part(0));
+            y           = ggml_ext_modulate(ctx, y, mod[0], mod[1]);
             auto qkv    = linear("proj.qkv", y);
             auto split  = [&](int i) {
                 return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2],
@@ -130,32 +143,32 @@ namespace MOSSImage {
             auto q       = norm("q_norm", split(0));
             auto k       = norm("k_norm", split(1));
             auto v       = split(2);
-            y            = Rope::attention(ctx, q, k, v, pe, nullptr, 1.f, false);
+            y            = attend(ctx, q, k, v, pe, ref_start);
             y            = linear("proj.o", y);
-            y            = ggml_mul(c, y, part(2));
+            y            = ggml_mul(c, y, mod[2]);
             x            = ggml_add(c, x, y);
             y            = norm("norm2", x);
-            y            = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, part(4))), part(3));
+            y            = ggml_ext_modulate(ctx, y, mod[3], mod[4]);
             auto up_gate = linear("proj.ffn_up_gate", y);
-            y            = situ(c, ggml_ext_slice(c, up_gate, 0, 0, config.ffn_dim), ggml_ext_slice(c, up_gate, 0, config.ffn_dim, 2 * config.ffn_dim));
+            y            = ggml_ext_situ(ctx, up_gate);
             y            = linear("proj.ffn_down", y);
-            y            = ggml_mul(c, y, part(5));
+            y            = ggml_mul(c, y, mod[5]);
             return ggml_add(c, x, y);
         }
 
         std::pair<ggml_tensor*, ggml_tensor*> forward_sequence(
-            GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* text,
-            ggml_tensor* local_image_pe, ggml_tensor* image_pe, ggml_tensor* text_pe,
-            const std::array<ggml_tensor*, 6>& mod) {
+            GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* body,
+            ggml_tensor* local_image_pe, ggml_tensor* image_pe, ggml_tensor* body_pe,
+            const std::vector<ggml_tensor*>& image_mod, const std::vector<ggml_tensor*>& body_mod,
+            int64_t text_len) {
             auto c = ctx->ggml_ctx;
             auto linear = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
             auto norm = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<RMSNorm>(blocks[name])->forward(ctx, h); };
             struct Stream {
                 ggml_tensor *x, *q, *k, *v;
             };
-            auto prepare = [&](ggml_tensor* x) {
-                auto y = norm("norm1", x);
-                y = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, mod[1])), mod[0]);
+            auto prepare = [&](ggml_tensor* x, const std::vector<ggml_tensor*>& mod) {
+                auto y = ggml_ext_modulate(ctx, norm("norm1", x), mod[0], mod[1]);
                 auto qkv = linear("proj.qkv", y);
                 auto part = [&](int i) {
                     return ggml_view_4d(c, qkv, config.head_dim, config.dim / config.head_dim, x->ne[1], x->ne[2],
@@ -163,31 +176,45 @@ namespace MOSSImage {
                 };
                 return Stream{x, norm("q_norm", part(0)), norm("k_norm", part(1)), part(2)};
             };
-            auto img = prepare(image);
-            auto txt = prepare(text);
-            // Exchange unrotated image K/V in FP16; text remains mirrored on both cards.
+            auto img = prepare(image, image_mod);
+            auto other = prepare(body, body_mod);
+            // Exchange unrotated image K/V in FP16; text and references stay mirrored.
             auto img_k = ggml_cast(c, sd_seq_gather(c, ctx->backend, ggml_cast(c, img.k, GGML_TYPE_F16)), GGML_TYPE_F32);
             auto img_v = sd_seq_gather(c, ctx->backend, ggml_cast(c, img.v, GGML_TYPE_F16));
-            auto txt_v = ggml_cast(c, txt.v, GGML_TYPE_F16);
-            auto img_q = Rope::apply_rope(ctx, img.q, local_image_pe, false);
-            img_k = Rope::apply_rope(ctx, img_k, image_pe, false);
-            auto txt_q = Rope::apply_rope(ctx, txt.q, text_pe, false);
-            auto txt_k = Rope::apply_rope(ctx, txt.k, text_pe, false);
-            auto k = ggml_concat(c, img_k, txt_k, 1);
-            auto v = ggml_concat(c, img_v, txt_v, 2);
+            const bool scale_kv = ctx->attn_scale > 0.f && ctx->attn_scale != 1.f;
+            if (scale_kv) {
+                img_v = ggml_cast(c, img_v, GGML_TYPE_F32);
+            }
+            auto body_v = scale_kv ? other.v : ggml_cast(c, other.v, GGML_TYPE_F16);
+            auto iq = Rope::apply_rope(ctx, img.q, local_image_pe, false);
+            auto ik = Rope::apply_rope(ctx, img_k, image_pe, false);
+            auto bq = Rope::apply_rope(ctx, other.q, body_pe, false);
+            auto bk = Rope::apply_rope(ctx, other.k, body_pe, false);
+            auto all_k = ggml_concat(c, ik, bk, 1);
+            auto all_v = ggml_concat(c, img_v, body_v, 2);
             const auto heads = config.dim / config.head_dim;
-            auto finish = [&](Stream& stream, ggml_tensor* q) {
-                auto y = ggml_ext_attention_ext(ctx, q, k, v, heads, nullptr, true, ctx->flash_attn_enabled, 1.f);
-                y = ggml_mul(c, linear("proj.o", y), mod[2]);
-                auto x = ggml_add(c, stream.x, y);
-                y = norm("norm2", x);
-                y = ggml_add(c, ggml_add(c, y, ggml_mul(c, y, mod[4])), mod[3]);
-                auto up_gate = linear("proj.ffn_up_gate", y);
-                y = situ(c, ggml_ext_slice(c, up_gate, 0, 0, config.ffn_dim), ggml_ext_slice(c, up_gate, 0, config.ffn_dim, 2 * config.ffn_dim));
-                y = ggml_mul(c, linear("proj.ffn_down", y), mod[5]);
-                return ggml_add(c, x, y);
+            auto attention = [&](ggml_tensor* q, ggml_tensor* k, ggml_tensor* v) {
+                return ggml_ext_attention_ext(ctx, q, k, v, heads, nullptr, true, ctx->attn_type);
             };
-            return {finish(img, img_q), finish(txt, txt_q)};
+            auto image_y = attention(iq, all_k, all_v);
+            ggml_tensor* body_y;
+            if (text_len == body->ne[1]) {
+                body_y = attention(bq, all_k, all_v);
+            } else {
+                // As in the whole-token path, reference queries see only references.
+                auto text_y = attention(ggml_ext_slice(ctx, bq, 1, 0, text_len, false), all_k, all_v);
+                auto refs_y = attention(ggml_ext_slice(ctx, bq, 1, text_len, body->ne[1], false),
+                                        ggml_ext_slice(ctx, bk, 1, text_len, body->ne[1], false),
+                                        ggml_ext_slice(ctx, body_v, 2, text_len, body->ne[1], false));
+                body_y = ggml_concat(c, text_y, refs_y, 1);
+            }
+            auto finish = [&](ggml_tensor* x, ggml_tensor* y, const std::vector<ggml_tensor*>& mod) {
+                x = ggml_add(c, x, ggml_mul(c, linear("proj.o", y), mod[2]));
+                y = ggml_ext_modulate(ctx, norm("norm2", x), mod[3], mod[4]);
+                y = ggml_ext_situ(ctx, linear("proj.ffn_up_gate", y));
+                return ggml_add(c, x, ggml_mul(c, linear("proj.ffn_down", y), mod[5]));
+            };
+            return {finish(image, image_y, image_mod), finish(body, body_y, body_mod)};
         }
     };
 
@@ -212,66 +239,89 @@ namespace MOSSImage {
             blocks["final_linear_video"] = std::make_shared<Linear>(config.dim, config.channels, false);
         }
 
-        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip) {
-            auto c            = ctx->ggml_ctx;
-            auto linear       = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
-            int64_t image_len = image->ne[0] * image->ne[1];
-            auto x            = linear("video_embedder", DiT::patchify(c, image, 1, 1));
-            text              = linear("text_embedder.proj", text);
-            auto text_pe      = ggml_ext_slice(c, pe, 3, image_len, image_len + text->ne[1]);
+        ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* image, ggml_tensor* time, ggml_tensor* text, ggml_tensor* pe, const std::vector<int>& skip, const std::vector<ggml_tensor*>& refs, ggml_tensor* modulation_rows) {
+            auto c           = ctx->ggml_ctx;
+            auto linear      = [&](const char* name, ggml_tensor* h) { return std::dynamic_pointer_cast<Linear>(blocks[name])->forward(ctx, h); };
+            auto embed_image = [&](ggml_tensor* latent) {
+                auto pixels = ggml_reshape_3d(c, latent, latent->ne[0] * latent->ne[1], latent->ne[2], latent->ne[3]);
+                return linear("video_embedder", ggml_cont(c, ggml_transpose(c, pixels)));
+            };
+            auto x                  = embed_image(image);
+            const int64_t image_len = x->ne[1];
+            text                    = linear("text_embedder.proj", text);
+            auto text_pe            = ggml_ext_slice(ctx, pe, 3, image_len, image_len + text->ne[1], false);
             for (int i = 0; i < 2; ++i) {
                 text = std::dynamic_pointer_cast<TextBlock>(blocks["text_embedder.blocks." + std::to_string(i)])->forward(ctx, text, text_pe);
             }
-            time      = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
-            auto mod  = linear("shared_block_modulation", time);
-            auto head = linear("video_head_modulation", time);
-            std::array<ggml_tensor*, 6> parts;
-            for (int i = 0; i < 6; ++i) {
-                parts[i] = ggml_ext_slice(c, mod, 0, i * config.dim, (i + 1) * config.dim);
+            const int64_t text_len  = text->ne[1];
+            const int64_t ref_start = image_len + text_len;
+            auto body               = text;
+            for (auto* ref : refs) {
+                body = ggml_concat(c, body, embed_image(ref), 1);
+            }
+
+            time       = linear("time_embedding.2", ggml_silu(c, linear("time_embedding.0", time)));
+            auto head  = linear("video_head_modulation", ggml_ext_slice(ctx, time, 1, 0, 1, false));
+            auto parts = ggml_ext_chunk(ctx, linear("shared_block_modulation", time), 6, 0, false);
+            for (auto*& part : parts) {
+                if (modulation_rows) {
+                    part = ggml_get_rows(c, part, modulation_rows);
+                }
                 if (ctx->graph != nullptr) {
-                    ggml_build_forward_expand(ctx->graph, parts[i]);
+                    ggml_build_forward_expand(ctx->graph, part);
                 }
             }
             const bool sequence = sd_backend_is_sequence_split(ctx->backend) && x->ne[2] == 1 && image_len >= 2;
-            ggml_tensor *image_pe = nullptr, *local_image_pe = nullptr;
+            ggml_tensor *image_pe = nullptr, *local_image_pe = nullptr, *body_pe = nullptr;
+            std::vector<ggml_tensor*> image_mod, body_mod;
             if (sequence) {
-                image_pe = ggml_ext_slice(c, pe, 3, 0, image_len);
+                image_pe       = ggml_ext_slice(ctx, pe, 3, 0, image_len, false);
                 local_image_pe = sd_seq_split(c, ctx->backend, image_pe, image_len);
-                x = sd_seq_split(c, ctx->backend, x, image_len);
+                body_pe        = ggml_ext_slice(ctx, pe, 3, image_len, image_len + body->ne[1], false);
+                x              = sd_seq_split(c, ctx->backend, x, image_len);
+                for (auto* part : parts) {
+                    if (part->ne[1] == 1) {
+                        image_mod.push_back(part);
+                        body_mod.push_back(part);
+                    } else {
+                        image_mod.push_back(sd_seq_split(c, ctx->backend, ggml_ext_slice(ctx, part, 1, 0, image_len, false), image_len));
+                        body_mod.push_back(ggml_ext_slice(ctx, part, 1, image_len, image_len + body->ne[1], false));
+                    }
+                }
             } else {
-                x = ggml_concat(c, x, text, 1);
+                x = ggml_concat(c, x, body, 1);
             }
             for (int64_t i = 0; i < config.depth; ++i) {
                 if (std::find(skip.begin(), skip.end(), i) == skip.end()) {
                     auto block = std::dynamic_pointer_cast<Block>(blocks["layers." + std::to_string(i)]);
                     if (sequence) {
-                        auto out = block->forward_sequence(ctx, x, text, local_image_pe, image_pe, text_pe, parts);
-                        x = out.first;
-                        text = out.second;
-                        sd::ggml_graph_cut::mark_graph_cut(text, "moss_image.layers." + std::to_string(i), "text");
+                        auto result = block->forward_sequence(ctx, x, body, local_image_pe, image_pe, body_pe, image_mod, body_mod, text_len);
+                        x = result.first;
+                        body = result.second;
+                        sd::ggml_graph_cut::mark_graph_cut(body, "moss_image.layers." + std::to_string(i), "body");
                     } else {
-                        x = block->forward(ctx, x, pe, parts);
+                        x = block->forward(ctx, x, pe, parts, ref_start);
                     }
                     sd::ggml_graph_cut::mark_graph_cut(x, "moss_image.layers." + std::to_string(i), "x");
                 }
             }
             if (!sequence) {
-                x = ggml_ext_slice(c, x, 1, 0, image_len);
+                x = ggml_ext_slice(ctx, x, 1, 0, image_len, false);
             }
             x          = std::dynamic_pointer_cast<RMSNorm>(blocks["final_norm_video"])->forward(ctx, x);
-            auto shift = ggml_ext_slice(c, head, 0, 0, config.dim);
-            auto scale = ggml_ext_slice(c, head, 0, config.dim, 2 * config.dim);
-            x          = ggml_add(c, ggml_add(c, x, ggml_mul(c, x, scale)), shift);
+            auto shift = ggml_ext_slice(ctx, head, 0, 0, config.dim, false);
+            auto scale = ggml_ext_slice(ctx, head, 0, config.dim, 2 * config.dim, false);
+            x          = ggml_ext_modulate(ctx, x, shift, scale);
             x          = linear("final_linear_video", x);
             if (sequence) {
                 x = sd_seq_gather(c, ctx->backend, x);
             }
-            return DiT::unpatchify(c, x, image->ne[1], image->ne[0], 1, 1);
+            return ggml_cont_4d(c, ggml_transpose(c, x), image->ne[0], image->ne[1], image->ne[2], image->ne[3]);
         }
     };
 
     struct MOSSImageRunner : public DiffusionModelRunner {
-        sd::PECache pe_cache_;
+        sd::PECache pe_cache_{2};
         MOSSImageConfig config;
         Model model;
         std::vector<float> time_data;
@@ -291,49 +341,83 @@ namespace MOSSImage {
                 LOG_ERROR("MOSS-Image requires latents, timesteps and text features");
                 return {};
             }
-            std::vector<int> skip;
-            if (auto extra = std::get_if<SkipLayerDiffusionExtra>(&inputs.extra)) {
-                if (extra->skip_layers) {
-                    skip = *extra->skip_layers;
+            const auto* extra = std::get_if<SkipLayerDiffusionExtra>(&inputs.extra);
+            const std::vector<int> no_skips;
+            const auto& skip       = extra && extra->skip_layers ? *extra->skip_layers : no_skips;
+            const auto* references = inputs.ref_latents;
+            if (references) {
+                for (const auto& ref : *references) {
+                    if (ref.empty() || ref.dim() != 4 || ref.shape()[2] != config.channels || ref.shape()[3] != 1) {
+                        throw std::runtime_error("MOSS-Image reference latents must have shape [width, height, channels, 1] with the model's latent channel count");
+                    }
                 }
             }
+            sd::Tensor<int32_t> modulation_rows;
             auto graph = [&]() {
                 auto gf   = new_graph_custom(65536);
                 auto x    = make_input(*inputs.x);
                 auto text = make_input(*inputs.context);
                 GGML_ASSERT(x->ne[3] == 1 && x->ne[2] == config.channels && text->ne[0] == config.text_dim);
-                int64_t h = x->ne[1], w = x->ne[0], nt = text->ne[1];
+                const auto h = x->ne[1], w = x->ne[0], nt = text->ne[1];
+                const auto ref_start = h * w + nt;
+                auto tokens          = ref_start;
+                // ai-toolkit aligns references with image positions. Chinoll aligns them with the start of the text.
+                const auto text_offset = references && !references->empty() && inputs.ref_rope_anchor != Rope::RefRoPEAnchor::TEXT_START ? -nt : 0;
                 sd::PECacheKey pe_key("moss_image.pe");
-                pe_key.add(h).add(w).add(nt).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
-                auto pe = make_input(pe_cache_.get_or_create(pe_key, [&]() {
+                pe_key.add(h).add(w).add(nt).add(text_offset).add(config.head_dim).add(circular_x_enabled).add(circular_y_enabled);
+                std::vector<ggml_tensor*> refs;
+                if (references) {
+                    for (const auto& ref : *references) {
+                        refs.push_back(make_input(ref));
+                        pe_key.add(ref.shape()[1]).add(ref.shape()[0]);
+                        tokens += ref.shape()[1] * ref.shape()[0];
+                    }
+                }
+                auto pe              = make_input(pe_cache_.get_or_create(pe_key, [&]() {
                     Rope::Embedding embedding;
-                    embedding.positions.append_image(static_cast<int>(h), static_cast<int>(w));
-                    embedding.positions.images.back().height_axis = 2;
-                    embedding.positions.images.back().width_axis  = 3;
-                    embedding.positions.append_tokens(nt);
-                    for (int64_t token = 0; token < h * w + nt; ++token) {
-                        float pos[4] = {0.f, float(token - h * w), 0.f, 0.f};
-                        if (token < h * w) {
-                            pos[1] = float(nt);
-                            pos[2] = float(token / w) - float(h - 1) / 2.f;
-                            pos[3] = float(token % w) - float(w - 1) / 2.f;
+                    embedding.ids.reserve(tokens);
+                    auto append_image = [&](int64_t height, int64_t width, float ref_index, float text_position) {
+                        embedding.positions.append_image(static_cast<int>(height), static_cast<int>(width));
+                        auto& region       = embedding.positions.images.back();
+                        region.height_axis = 2;
+                        region.width_axis  = 3;
+                        for (int64_t i = 0; i < height * width; ++i) {
+                            embedding.ids.push_back({ref_index, text_position,
+                                                     float(i / width) - float(height - 1) / 2.f,
+                                                     float(i % width) - float(width - 1) / 2.f});
                         }
-                        embedding.ids.push_back({pos[0], pos[1], pos[2], pos[3]});
+                    };
+                    append_image(h, w, 0.f, float(nt + text_offset));
+                    embedding.positions.append_tokens(nt);
+                    for (int64_t i = 0; i < nt; ++i) {
+                        embedding.ids.push_back({0.f, float(i + text_offset), 0.f, 0.f});
+                    }
+                    for (size_t i = 0; i < refs.size(); ++i) {
+                        append_image(refs[i]->ne[1], refs[i]->ne[0], float(i + 1), 0.f);
                     }
                     embedding.values = Rope::embed_nd(embedding.ids, 1, 10000.f, std::vector<int>(4, static_cast<int>(config.head_dim / 4)), embedding.layout, &embedding.frequencies);
-                    auto values      = finish_rope_pe(std::move(embedding));
-                    return sd::Tensor<float>({2, 2, config.head_dim / 2, h * w + nt}, std::move(values));
+                    return sd::Tensor<float>({2, 2, config.head_dim / 2, tokens}, finish_rope_pe(std::move(embedding)));
                 }));
-                time_data.resize(config.freq_dim);
-                for (int64_t i = 0; i < config.freq_dim / 2; ++i) {
-                    double angle                       = inputs.timesteps->values()[0] * std::pow(10000.0, -double(i) / double(config.freq_dim / 2));
-                    time_data[i]                       = float(std::cos(angle));
-                    time_data[i + config.freq_dim / 2] = float(std::sin(angle));
+                const auto half      = config.freq_dim / 2;
+                const int time_count = refs.empty() ? 1 : 2;
+                time_data.assign(time_count * config.freq_dim, 0.f);
+                for (int64_t i = 0; i < half; ++i) {
+                    const double angle  = inputs.timesteps->values()[0] * std::pow(10000.0, -double(i) / double(half));
+                    time_data[i]        = float(std::cos(angle));
+                    time_data[i + half] = float(std::sin(angle));
                 }
-                auto time = ggml_new_tensor_3d(compute_ctx, GGML_TYPE_F32, config.freq_dim, 1, 1);
+                ggml_tensor* rows = nullptr;
+                if (!refs.empty()) {
+                    // The second row is the timestep-zero embedding for reference tokens.
+                    std::fill_n(time_data.begin() + config.freq_dim, half, 1.f);
+                    modulation_rows = sd::Tensor<int32_t>::zeros({tokens});
+                    std::fill_n(modulation_rows.data() + ref_start, tokens - ref_start, 1);
+                    rows = make_input(modulation_rows);
+                }
+                auto time = ggml_new_tensor_2d(compute_ctx, GGML_TYPE_F32, config.freq_dim, time_count);
                 set_backend_tensor_data(time, time_data.data());
                 auto ctx = get_context(gf);
-                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip));
+                ggml_build_forward_expand(gf, model.forward(&ctx, x, time, text, pe, skip, refs, rows));
                 return gf;
             };
             return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), inputs.x->dim());

@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -9,7 +8,7 @@
 #include "model/diffusion/moss_image.hpp"
 
 // Exercise both the public model output and the image/text streams across two blocks.
-static std::vector<float> run(bool split, bool gpu, bool model_output) {
+static std::vector<float> run(bool split, bool gpu, bool model_output, bool edit = false) {
     auto single = gpu ? ggml_backend_init_by_name("CUDA0", nullptr) : sd_backend_cpu_init();
     GGML_ASSERT(single != nullptr);
     if (!gpu) sd_backend_cpu_set_n_threads(single, 1);
@@ -22,6 +21,8 @@ static std::vector<float> run(bool split, bool gpu, bool model_output) {
     auto weights_ctx = ggml_init({8 * 1024 * 1024, nullptr, true});
     auto ctx = ggml_init({64 * 1024 * 1024, nullptr, true});
     constexpr int64_t dim = 256, head = 128, image_tokens = 7, text_tokens = 3;
+    const int64_t ref_tokens = edit ? 2 : 0;
+    const int64_t tokens = image_tokens + text_tokens + ref_tokens;
     MOSSImage::MOSSImageConfig config;
     config.dim = dim;
     config.head_dim = head;
@@ -53,10 +54,12 @@ static std::vector<float> run(bool split, bool gpu, bool model_output) {
     auto img = model_output ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, image_tokens, 1, config.channels, 1)
                             : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, image_tokens);
     auto txt = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, model_output ? config.text_dim : dim, text_tokens);
-    auto time = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, config.freq_dim, 1);
-    std::array<ggml_tensor*, 6> mod;
+    auto time = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, config.freq_dim, edit ? 2 : 1);
+    std::vector<ggml_tensor*> mod(6);
     for (auto& part : mod) part = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dim, 1);
-    auto pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, head / 2, image_tokens + text_tokens);
+    auto pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, head / 2, tokens);
+    auto ref = edit ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, ref_tokens, config.channels, 1) : nullptr;
+    auto rows = edit ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, tokens) : nullptr;
     auto inputs_buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
     int input_seed = 0;
     auto initialize = [&](ggml_tensor* tensor) {
@@ -67,9 +70,15 @@ static std::vector<float> run(bool split, bool gpu, bool model_output) {
     initialize(img);
     initialize(txt);
     initialize(time);
+    if (edit) {
+        initialize(ref);
+        std::vector<int32_t> indices(tokens, 0);
+        std::fill(indices.end() - ref_tokens, indices.end(), 1);
+        ggml_backend_tensor_set(rows, indices.data(), 0, indices.size() * sizeof(int32_t));
+    }
     for (auto part : mod) initialize(part);
     std::vector<std::vector<float>> positions;
-    for (int i = 0; i < image_tokens + text_tokens; ++i) {
+    for (int64_t i = 0; i < tokens; ++i) {
         positions.push_back({float((i * 7) % 11), float(i % 3), float(i * i % 13), float((i * 3) % 5)});
     }
     auto pe_values = Rope::embed_nd(positions, 1, 10000.f, {32, 32, 32, 32});
@@ -77,24 +86,25 @@ static std::vector<float> run(bool split, bool gpu, bool model_output) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    runner.flash_attn_enabled = true;
+    runner.attn_type = SDAttentionType::FLASH;
     auto graph = ggml_new_graph_custom(ctx, 16384, false);
     runner.graph = graph;
     ggml_tensor* out;
     if (model_output) {
-        out = model.forward(&runner, img, time, txt, pe, {});
+        auto refs = edit ? std::vector<ggml_tensor*>{ref} : std::vector<ggml_tensor*>{};
+        out = model.forward(&runner, img, time, txt, pe, {}, refs, rows);
     } else if (split) {
-        auto image_pe = ggml_ext_slice(ctx, pe, 3, 0, image_tokens);
-        auto text_pe = ggml_ext_slice(ctx, pe, 3, image_tokens, image_tokens + text_tokens);
+        auto image_pe = ggml_ext_slice(&runner, pe, 3, 0, image_tokens, false);
+        auto text_pe = ggml_ext_slice(&runner, pe, 3, image_tokens, image_tokens + text_tokens, false);
         auto local_pe = sd_seq_split(ctx, backend, image_pe, image_tokens);
         img = sd_seq_split(ctx, backend, img, image_tokens);
-        auto streams = first.forward_sequence(&runner, img, txt, local_pe, image_pe, text_pe, mod);
-        streams = second.forward_sequence(&runner, streams.first, streams.second, local_pe, image_pe, text_pe, mod);
+        auto streams = first.forward_sequence(&runner, img, txt, local_pe, image_pe, text_pe, mod, mod, text_tokens);
+        streams = second.forward_sequence(&runner, streams.first, streams.second, local_pe, image_pe, text_pe, mod, mod, text_tokens);
         out = ggml_concat(ctx, sd_seq_gather(ctx, backend, streams.first), streams.second, 1);
     } else {
         out = ggml_concat(ctx, img, txt, 1);
-        out = first.forward(&runner, out, pe, mod);
-        out = second.forward(&runner, out, pe, mod);
+        out = first.forward(&runner, out, pe, mod, image_tokens + text_tokens);
+        out = second.forward(&runner, out, pe, mod, image_tokens + text_tokens);
     }
     ggml_build_forward_expand(graph, out);
     auto allocator = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
@@ -118,9 +128,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     const bool gpu = argc == 2;
-    for (bool model_output : {false, true}) {
-        auto reference = run(false, gpu, model_output);
-        auto split = run(true, gpu, model_output);
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool model_output = mode > 0;
+        const bool edit = mode == 2;
+        auto reference = run(false, gpu, model_output, edit);
+        auto split = run(true, gpu, model_output, edit);
         if (reference.size() != split.size()) return 1;
         float max_error = 0.f;
         for (size_t i = 0; i < reference.size(); ++i) {
@@ -128,7 +140,7 @@ int main(int argc, char** argv) {
             max_error = std::max(max_error, std::abs(reference[i] - split[i]));
         }
         std::printf("MOSS %s whole vs sequence: max absolute error %.9g\n",
-                    model_output ? "model output" : "image and text blocks", max_error);
+                    edit ? "reference edit" : model_output ? "model output" : "image and text blocks", max_error);
         if (max_error > 0.002f) return 2;
     }
     return 0;

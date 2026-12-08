@@ -64,18 +64,18 @@ static std::vector<float> run(bool split, bool version21, bool gpu) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    runner.flash_attn_enabled = true;
+    runner.attn_type = SDAttentionType::FLASH;
     auto graph = ggml_new_graph_custom(ctx, 4096, false);
     runner.graph = graph;
     ggml_tensor* out_img;
     ggml_tensor* out_txt;
     if (split) {
-        auto txt_pe = ggml_ext_slice(ctx, pe, 3, 0, text_tokens);
-        auto img_pe = ggml_ext_slice(ctx, pe, 3, text_tokens, text_tokens + image_tokens);
+        auto txt_pe = ggml_ext_slice(&runner, pe, 3, 0, text_tokens, false);
+        auto img_pe = ggml_ext_slice(&runner, pe, 3, text_tokens, text_tokens + image_tokens, false);
         img = sd_seq_split(ctx, backend, img, image_tokens);
         auto local_pe = sd_seq_split(ctx, backend, img_pe, image_tokens);
         if (version21) {
-            auto modulation = ggml_ext_chunk(ctx, mods, 4, 0);
+            auto modulation = ggml_ext_chunk(&runner, mods, 4, 0);
             auto result = block.forward_sequence(&runner, img, txt, modulation, local_pe, img_pe, txt_pe, mask);
             out_img = result.first;
             out_txt = result.second;
@@ -90,9 +90,9 @@ static std::vector<float> run(bool split, bool version21, bool gpu) {
         layout.prefix_length = text_tokens;
         layout.segments = {{0, text_tokens, 0, -1}, {text_tokens, text_tokens + image_tokens, text_tokens, 0}};
         auto joint = ggml_concat(ctx, txt, img, 1);
-        joint = block.forward(&runner, joint, ggml_ext_chunk(ctx, mods, 4, 0), pe, layout, {mask, nullptr}, {});
-        out_txt = ggml_ext_slice(ctx, joint, 1, 0, text_tokens);
-        out_img = ggml_ext_slice(ctx, joint, 1, text_tokens, text_tokens + image_tokens);
+        joint = block.forward(&runner, joint, ggml_ext_chunk(&runner, mods, 4, 0), pe, layout, {mask, nullptr}, {});
+        out_txt = ggml_ext_slice(&runner, joint, 1, 0, text_tokens, false);
+        out_img = ggml_ext_slice(&runner, joint, 1, text_tokens, text_tokens + image_tokens, false);
     } else {
         auto result = attention.forward(&runner, img, txt, pe);
         out_img = result.first;

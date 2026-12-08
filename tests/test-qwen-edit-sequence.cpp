@@ -71,7 +71,7 @@ static std::vector<float> run(bool split, bool gpu, bool zero_cond_t) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    runner.flash_attn_enabled = true;
+    runner.attn_type = SDAttentionType::FLASH;
     auto graph = ggml_new_graph_custom(ctx, 8192, false);
     runner.graph = graph;
     auto out = model.forward(&runner, target, timestep, nullptr, text, pe, {reference}, zero_cond_t ? index : nullptr);

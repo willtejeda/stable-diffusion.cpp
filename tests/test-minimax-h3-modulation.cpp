@@ -18,7 +18,7 @@ static int check_block(bool curves) {
     config.ffn_hidden_size = 48;
     config.adaln_curve_grid = curves ? 4 : 0;
     config.time_embed_dim = 16;
-    MiniMaxH3::TransformerBlock block(config);
+    MiniMaxH3::TransformerBlock block(config, {});
     block.init(ctx);
     std::map<std::string, ggml_tensor*> weights;
     block.get_param_tensors(weights);
@@ -50,8 +50,8 @@ static int check_block(bool curves) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    auto reference = block.forward(&runner, x, time, spans, nullptr);
-    auto indexed = block.forward(&runner, x, time, spans, nullptr, index);
+    auto reference = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, "");
+    auto indexed   = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, "", index);
     auto graph = ggml_new_graph_custom(ctx, 4096, false);
     ggml_build_forward_expand(graph, reference);
     ggml_build_forward_expand(graph, indexed);
