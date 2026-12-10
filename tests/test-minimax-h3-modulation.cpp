@@ -50,8 +50,8 @@ static int check_block(bool curves) {
     GGMLRunnerContext runner;
     runner.backend = backend;
     runner.ggml_ctx = ctx;
-    auto reference = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, "");
-    auto indexed   = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, "", index);
+    auto reference = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, -1, "");
+    auto indexed   = block.forward(&runner, x, time, spans, nullptr, nullptr, 0, -1, "", index);
     auto graph = ggml_new_graph_custom(ctx, 4096, false);
     ggml_build_forward_expand(graph, reference);
     ggml_build_forward_expand(graph, indexed);
