@@ -58,5 +58,5 @@ pixels = image::to_f32(capped, channels = 4)
 ```
 
 See the [editing guide](edit.md), the
-[ControlNet example](../dgl/sd/sd1-5-controlnet.dgl), and the
+[ControlNet example](../../dgl-templates/sd/sd1-5-controlnet.dgl), and the
 [built-in catalog](../dgl-builtins.md) for complete interfaces.

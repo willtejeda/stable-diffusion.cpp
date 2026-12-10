@@ -454,7 +454,8 @@ namespace MiniMaxH3 {
 
         ggml_tensor* attend(GGMLRunnerContext* ctx,
                             const std::vector<ggml_tensor*>& qkv,
-                            ggml_tensor* pe = nullptr,
+                            ggml_tensor* pe,
+                            int64_t exact_prefix = -1,
                             ggml_tensor* k_pe = nullptr) {
             // Budget one F32 Q/K tensor per group, not the full attention working set.
             const double head_bytes  = double(ggml_row_size(GGML_TYPE_F32, head_dim)) * qkv[0]->ne[2] * qkv[0]->ne[3];
@@ -469,18 +470,19 @@ namespace MiniMaxH3 {
                     for (auto tensor : qkv) {
                         part.push_back(ggml_ext_slice(ctx, tensor, 1, start, std::min(start + head_chunk, heads), false));
                     }
-                    outputs.push_back(attend_heads(ctx, part, pe, k_pe));
+                    outputs.push_back(attend_heads(ctx, part, pe, exact_prefix, k_pe));
                     // Keep each head group's temporaries out of the concatenation tree's live set.
                     ctx->expand_graph(outputs.back());
                 }
                 return ggml_ext_vec_concat(ctx, outputs, 0);
             }
-            return attend_heads(ctx, qkv, pe, k_pe);
+            return attend_heads(ctx, qkv, pe, exact_prefix, k_pe);
         }
 
         ggml_tensor* attend_heads(GGMLRunnerContext* ctx,
                                   const std::vector<ggml_tensor*>& qkv,
                                   ggml_tensor* pe,
+                                  int64_t exact_prefix,
                                   ggml_tensor* k_pe) {
             auto q_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["q_norm"]);
             auto k_norm = std::dynamic_pointer_cast<RMSNorm>(blocks["k_norm"]);
@@ -502,15 +504,19 @@ namespace MiniMaxH3 {
                 q = attention_layout(ctx->ggml_ctx, q);
                 k = attention_layout(ctx->ggml_ctx, k);
             }
-            auto out = ggml_ext_attention_ext(ctx,
-                                              q,
-                                              k,
-                                              v,
-                                              static_cast<int>(qkv[0]->ne[1]),
-                                              nullptr,
-                                              true,
-                                              ctx->attn_type,
-                                              1.f / 128.f);
+            const int64_t group_heads = v->ne[1];
+            const auto attn_type      = ctx->attn_type == SDAttentionType::SOL && exact_prefix < 0 ? SDAttentionType::FLASH : ctx->attn_type;
+            auto out                  = ggml_ext_attention_ext(ctx,
+                                                               q,
+                                                               k,
+                                                               v,
+                                                               group_heads,
+                                                               nullptr,
+                                                               true,
+                                                               attn_type,
+                                                               1.f / 128.f,
+                                                               nullptr,
+                                                               std::max<int64_t>(0, exact_prefix));
             return out;
         }
 
@@ -679,6 +685,7 @@ namespace MiniMaxH3 {
                              ggml_tensor* pe,
                              ggml_tensor* tile_indices,
                              int64_t tile_rows,
+                             int64_t exact_prefix,
                              const std::string& block_name,
                              ggml_tensor* modulation_index = nullptr,
                              ggml_tensor* k_pe = nullptr) {
@@ -700,7 +707,7 @@ namespace MiniMaxH3 {
                 };
                 auto h   = ggml_ext_modulate(ctx, norm1->forward(ctx, x), pick(0), pick(1));
                 auto qkv = attn->project_qkv(ctx, {h});
-                h        = attn->project_output(ctx, attn->attend(ctx, qkv, pe, k_pe));
+                h        = attn->project_output(ctx, attn->attend(ctx, qkv, pe, -1, k_pe));
                 auto residual = ggml_add(ctx->ggml_ctx, x, ggml_mul(ctx->ggml_ctx, h, pick(2)));
                 h = ggml_ext_modulate(ctx, norm2->forward(ctx, residual), pick(3), pick(4));
                 return ggml_add(ctx->ggml_ctx, residual, ggml_mul(ctx->ggml_ctx, mlp->forward(ctx, h), pick(5)));
@@ -759,7 +766,7 @@ namespace MiniMaxH3 {
                 return ggml_ext_vec_concat(ctx, tiles, 1);
             }
             auto qkv      = attn->project_qkv(ctx, inputs, prepare_input);
-            auto attended = attn->attend(ctx, qkv, pe);
+            auto attended = attn->attend(ctx, qkv, pe, exact_prefix);
             std::vector<ggml_tensor*> projections;
             for (const auto& segment : segments) {
                 auto part = ggml_ext_slice(ctx, attended, 1, segment.start, segment.end, false);
@@ -911,6 +918,10 @@ namespace MiniMaxH3 {
             auto condition_proj = std::dynamic_pointer_cast<Linear>(blocks["condition_proj"]);
             auto token_refiner  = std::dynamic_pointer_cast<TokenRefiner>(blocks["token_refiner"]);
             auto projected      = condition_proj->forward(ctx, context);
+            if (projected->op == GGML_OP_ADD && projected->view_src == projected->src[0]) {
+                // Give the cut an independent output that can be bound to the cache before execution.
+                projected = ggml_add(ctx->ggml_ctx, projected->src[0], projected->src[1]);
+            }
             sd::ggml_graph_cut::mark_graph_cut(projected,
                                                "minimax_h3.condition_proj",
                                                "hidden_states");
@@ -1105,7 +1116,8 @@ namespace MiniMaxH3 {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
                 const auto cut  = "minimax_h3." + name;
-                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, cut, modulation_index, k_pe);
+                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, video_segment.start,
+                                                 cut, modulation_index, k_pe);
                 sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
             }
             if (modulation_index != nullptr) {
@@ -1682,7 +1694,8 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (sd_backend_is_sequence_split(runtime_backend) || !can_segment_graph() || attn_type != SDAttentionType::FLASH) {
+            if (sd_backend_is_sequence_split(runtime_backend) || !can_segment_graph() ||
+                (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL)) {
                 return whole_graph();
             }
 
