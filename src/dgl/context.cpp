@@ -123,6 +123,9 @@ namespace sd::dgl {
             if (!parse_strict_bool(value, enabled))
                 throw std::runtime_error("embed_metadata expects a boolean");
             embed_metadata = enabled;
+        } else if (key == "log_execution_time") {
+            if (!parse_strict_bool(value, log_execution_time))
+                throw std::runtime_error("log_execution_time expects a boolean");
         } else if (key == "linear_type") {
             SDBackendAssignment assignment;
             std::string error;
@@ -247,7 +250,7 @@ namespace sd::dgl {
         nlohmann::json files    = nlohmann::json::object();
         nlohmann::json bindings = nlohmann::json::array();
         for (const auto& binding : loras->bindings)
-            bindings.push_back({file_key(binding.file->path, files), binding.weight});
+            bindings.push_back({file_key(binding.file->path, files), binding.weight, binding.require_match});
         auto lora_revision = files.dump();
         ResourceKey identity{source.key, nlohmann::json::array({int(loras->mode), std::move(bindings)}).dump()};
 

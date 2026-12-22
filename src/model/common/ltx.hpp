@@ -239,10 +239,11 @@ namespace LTXV {
 
         ggml_tensor* forward(GGMLRunnerContext* ctx,
                              ggml_tensor* x,
-                             ggml_tensor* context = nullptr,
-                             ggml_tensor* mask    = nullptr,
-                             ggml_tensor* pe      = nullptr,
-                             ggml_tensor* k_pe    = nullptr) {
+                             ggml_tensor* context        = nullptr,
+                             ggml_tensor* mask           = nullptr,
+                             ggml_tensor* pe             = nullptr,
+                             ggml_tensor* k_pe           = nullptr,
+                             int64_t sparse_exact_prefix = -1) {
             if (context == nullptr) {
                 context = x;
             }
@@ -310,7 +311,7 @@ namespace LTXV {
                 k = ggml_permute(ctx->ggml_ctx, split_heads(k), 0, 2, 1, 3);
                 v = split_heads(v);
             }
-            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->attn_type);
+            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->attn_type, 1.f, nullptr, sparse_exact_prefix);
 
             if (blocks.count("to_gate_logits") > 0) {
                 auto to_gate_logits = std::dynamic_pointer_cast<Linear>(blocks["to_gate_logits"]);

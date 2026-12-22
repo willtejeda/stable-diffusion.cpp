@@ -25,9 +25,11 @@ void sd_ggml_rotate_convrot(float* values, int64_t width, int group) {
 
 #ifndef SD_USE_UPSTREAM_GGML
 #include "core/cpu/registration.h"
+#include "core/indexed_modulation.h"
 #include "ggml-ext.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <mutex>
 #include <unordered_set>
@@ -66,6 +68,35 @@ ggml_ext_op_t sd_ggml_modulate_op() {
         return result;
     }();
     return op;
+}
+
+template <bool Residual>
+static bool indexed_modulation_infer(ggml_tensor* const* inputs, int count, const void*, ggml_ext_tensor_desc* out) {
+    if (count != 4 || !inputs[0] || !inputs[1] || !inputs[2] || !inputs[3])
+        return false;
+    const auto* x     = inputs[0];
+    const auto* table = inputs[1];
+    const auto* other = inputs[2];
+    const auto* ids   = inputs[3];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || !ggml_is_contiguous(x) || x->ne[1] > INT_MAX ||
+        table->type != GGML_TYPE_F32 || !ggml_is_matrix(table) || table->ne[0] != x->ne[0] ||
+        table->nb[0] != sizeof(float) || table->nb[1] % sizeof(float) ||
+        ids->type != GGML_TYPE_I32 || !ggml_is_vector(ids) || !ggml_is_contiguous(ids) || ids->ne[0] != x->ne[1] ||
+        other->type != GGML_TYPE_F32 || !ggml_are_same_shape(other, Residual ? x : table) ||
+        (Residual ? !ggml_is_contiguous(other) : (other->nb[0] != sizeof(float) || other->nb[1] != table->nb[1])))
+        return false;
+    out->type = GGML_TYPE_F32;
+    std::memcpy(out->ne, x->ne, sizeof(out->ne));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_indexed_modulation_op(bool residual) {
+    static const ggml_ext_op_desc mod  = {GGML_EXT_ABI_VERSION, "sd.indexed_modulate.v1", 0, indexed_modulation_infer<false>};
+    static const ggml_ext_op_desc gate = {GGML_EXT_ABI_VERSION, "sd.indexed_residual.v1", 0, indexed_modulation_infer<true>};
+    static const auto mod_op           = ggml_ext_register_op(&mod);
+    static const auto gate_op          = ggml_ext_register_op(&gate);
+    GGML_ASSERT(mod_op && gate_op);
+    return residual ? gate_op : mod_op;
 }
 
 bool sd_ggml_modulate_describe(const ggml_tensor* node) {
@@ -572,7 +603,7 @@ static bool sage_attn_infer(ggml_tensor* const* inputs, int count, const void* a
     SDSageAttentionParams params;
     std::memcpy(&params, attributes, sizeof(params));
     if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.v_scale) || params.v_scale <= 0.f ||
-        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_INT8)
+        params.mode < GGML_SAGE_ATTN_AUTO || params.mode > GGML_SAGE_ATTN_3)
         return false;
     for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
@@ -667,17 +698,13 @@ bool sd_ggml_sage_mask_class_describe(const ggml_tensor* node, SDSageMaskClassPa
     return true;
 }
 
-static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
-    if (count != 3 || !attributes)
-        return false;
-    SDSolAttentionParams params;
-    std::memcpy(&params, attributes, sizeof(params));
-    if (!std::isfinite(params.scale) || params.scale <= 0.f || !std::isfinite(params.tau))
+static bool sparse_attn_infer(ggml_tensor* const* inputs, float scale, int64_t exact_prefix, ggml_ext_tensor_desc* out) {
+    if (!std::isfinite(scale) || scale <= 0.f)
         return false;
     const auto* q = inputs[0];
-    if (!q || q->ne[0] != 128 || params.exact_prefix < 0 || params.exact_prefix > q->ne[1])
+    if (!q || q->ne[0] != 128 || exact_prefix < 0 || exact_prefix > q->ne[1])
         return false;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < 3; ++i) {
         const auto* t = inputs[i];
         if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_are_same_shape(q, t))
             return false;
@@ -696,6 +723,23 @@ static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* at
     return true;
 }
 
+static bool sol_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSolAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return std::isfinite(params.tau) && sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
+}
+
+static bool spark_attn_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 3 || !attributes)
+        return false;
+    SDSparkAttentionParams params;
+    std::memcpy(&params, attributes, sizeof(params));
+    return params.density > 0.f && params.density <= 1.f &&
+           sparse_attn_infer(inputs, params.scale, params.exact_prefix, out);
+}
+
 ggml_ext_op_t sd_ggml_sol_attn_op() {
     static const auto op = [] {
         const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.sol_attn.v1", sizeof(SDSolAttentionParams), sol_attn_infer};
@@ -712,6 +756,27 @@ bool sd_ggml_sol_attn_describe(const ggml_tensor* node, SDSolAttentionParams* pa
     ggml_ext_tensor_desc output;
     const auto* attributes = ggml_ext_op_attributes(node);
     if (!sol_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_spark_attn_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.spark_attn.v1", sizeof(SDSparkAttentionParams), spark_attn_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_spark_attn_describe(const ggml_tensor* node, SDSparkAttentionParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_spark_attn_op() || node->src[3] || !ggml_is_contiguous(node))
+        return false;
+    ggml_ext_tensor_desc output;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    if (!spark_attn_infer(node->src, 3, attributes, &output) || node->type != output.type || std::memcmp(node->ne, output.ne, sizeof(output.ne)))
         return false;
     std::memcpy(params, attributes, sizeof(*params));
     return true;
@@ -789,6 +854,10 @@ void sd_ggml_register_extensions(ggml_backend_t backend) {
     }
     if (!cpu) {
 #ifdef SD_BACKEND_EXTENSIONS
+#ifdef SD_USE_VULKAN
+        // The fragment layout probe needs an initialized backend to submit GPU work.
+        sd_ggml_register_vulkan_attention(backend);
+#endif
         for (auto register_backend : sd_backend_extensions)
             register_backend(device);
 #endif

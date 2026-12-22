@@ -1,5 +1,6 @@
 #include <initializer_list>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -952,6 +953,9 @@ std::string convert_diffusers_dit_to_original_krea2(std::string name) {
         {"txt_in.norm.", "txtmlp.0."},
         {"last.norm.weight", "last.norm.scale"},
         {"last.modulation.weight", "last.modulation.lin"},
+        // LoRA suffix conversion adds .weight, but Krea2 registers these parameters directly.
+        {".scale.weight.", ".scale."},
+        {".lin.weight.", ".lin."},
     };
 
     replace_with_prefix_map(name, prefix_map);
@@ -1522,6 +1526,12 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
         "output_proj",
         "token_refiner",
     };
+    if (sd_version_is_anima(version) && (starts_with(name, "te_") || starts_with(name, "te1_"))) {
+        for (const char* token : {"down_proj", "gate_proj", "up_proj", "o_proj", "q_norm", "k_norm",
+                                  "input_layernorm", "post_attention_layernorm", "embed_tokens"}) {
+            protected_tokens.push_back(token);
+        }
+    }
     if (sd_version_is_krea2(version)) {
         protected_tokens.push_back("text_fusion");
         protected_tokens.push_back("layerwise_blocks");
@@ -1856,6 +1866,12 @@ std::string convert_tensor_name(std::string name, SDVersion version) {
 
     if (sd_version_is_flux(version)) {
         prefix_map["te1."] = "text_encoders.clip_l.transformer.";
+    }
+
+    if (is_lora && sd_version_is_anima(version)) {
+        for (const std::string prefix : {"te.", "te1.", "text_encoder."}) {
+            prefix_map[prefix] = starts_with(name, prefix + "model.") ? "text_encoders.llm." : "text_encoders.llm.model.";
+        }
     }
 
     if (sd_version_is_unet(version)) {
