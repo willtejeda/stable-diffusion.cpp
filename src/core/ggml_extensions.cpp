@@ -834,6 +834,45 @@ bool sd_ggml_window_attn_describe(const ggml_tensor* node, SDWindowAttentionPara
     return true;
 }
 
+static bool rank_gather_infer(ggml_tensor* const* inputs, int count, const void* attributes, ggml_ext_tensor_desc* out) {
+    if (count != 1 || !attributes || !inputs[0])
+        return false;
+    SDRankGatherParams p;
+    std::memcpy(&p, attributes, sizeof(p));
+    const auto* x = inputs[0];
+    if (p.count != 2 || p.rank < 0 || p.rank >= p.count || p.n_tokens < p.count || p.axis < 0 || p.axis >= GGML_MAX_DIMS ||
+        ggml_is_quantized(x->type) || !ggml_is_contiguous(x))
+        return false;
+    const int64_t local = p.n_tokens * (p.rank + 1) / p.count - p.n_tokens * p.rank / p.count;
+    if (x->ne[p.axis] % local != 0)
+        return false;
+    out->type = x->type;
+    std::memcpy(out->ne, x->ne, sizeof(out->ne));
+    out->ne[p.axis] = x->ne[p.axis] / local * p.n_tokens;
+    return true;
+}
+
+ggml_ext_op_t sd_ggml_rank_gather_op() {
+    static const auto op = [] {
+        const ggml_ext_op_desc desc = {GGML_EXT_ABI_VERSION, "sd.rank_gather.v1", sizeof(SDRankGatherParams), rank_gather_infer};
+        auto result                 = ggml_ext_register_op(&desc);
+        GGML_ASSERT(result);
+        return result;
+    }();
+    return op;
+}
+
+bool sd_ggml_rank_gather_describe(const ggml_tensor* node, SDRankGatherParams* params) {
+    if (!node || ggml_ext_op_get(node) != sd_ggml_rank_gather_op() || node->src[1] || !ggml_is_contiguous(node))
+        return false;
+    const auto* attributes = ggml_ext_op_attributes(node);
+    ggml_ext_tensor_desc out;
+    if (!rank_gather_infer(node->src, 1, attributes, &out) || node->type != out.type || std::memcmp(node->ne, out.ne, sizeof(out.ne)))
+        return false;
+    std::memcpy(params, attributes, sizeof(*params));
+    return true;
+}
+
 void sd_ggml_register_extensions(ggml_backend_t backend) {
     if (!backend) {
         return;

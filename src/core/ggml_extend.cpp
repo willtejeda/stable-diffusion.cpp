@@ -1,3 +1,4 @@
+#include "core/rank_split.h"
 #include "core/ggml_extend.h"
 
 #include <cmath>
@@ -812,6 +813,10 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         }
         v_in = v_f16;
         v_in = ggml_reshape_3d(ctx, v_in, v_in->ne[0], L_k, n_kv_head * N);
+        if (runner_ctx->rank_kv_tokens > 0) {
+            k_in = sd_rank_gather(ctx, k_in, runner_ctx->rank_kv_tokens, 1);
+            v_in = sd_rank_gather(ctx, v_in, runner_ctx->rank_kv_tokens, 1);
+        }
 
         if (mask_in != nullptr) {
             // ggml_flash_attn_ext expects the mask as a contiguous F16 tensor shaped
@@ -871,6 +876,7 @@ ggml_tensor* ggml_ext_attention_ext(GGMLRunnerContext* runner_ctx,
         }
     }
 
+    GGML_ASSERT((kqv != nullptr || runner_ctx->rank_kv_tokens == 0) && "a rank split needs flash attention");
     if (kqv == nullptr) {
         // if (flash_attn) {
         //     LOG_VERBOSE("fallback to default attention, L_q:%d L_k:%d n_head:%d C:%d d_head:%d N:%d", L_q, L_k, n_head, C, d_head, N);

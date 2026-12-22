@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/rank_split.h"
 #include "core/ggml_tensor_utils.h"
 #include "core/tensor_split.h"
 #include "model/common/block.hpp"
@@ -311,7 +312,9 @@ namespace LTXV {
                 k = ggml_permute(ctx->ggml_ctx, split_heads(k), 0, 2, 1, 3);
                 v = split_heads(v);
             }
-            auto out = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->attn_type, 1.f, nullptr, sparse_exact_prefix);
+            ctx->rank_kv_tokens = seq_gather_kv ? ctx->rank_tokens : 0;
+            auto out            = ggml_ext_attention_ext(ctx, q, k, v, heads, mask, strided_qk, ctx->attn_type, 1.f, nullptr, sparse_exact_prefix);
+            ctx->rank_kv_tokens = 0;
 
             if (blocks.count("to_gate_logits") > 0) {
                 auto to_gate_logits = std::dynamic_pointer_cast<Linear>(blocks["to_gate_logits"]);

@@ -35,6 +35,18 @@ struct SDVAEFrameNormParams {
     float eps;
 };
 
+// Every rank's part of a tensor split by tokens, in rank order along `axis` (core/rank_split.h).
+struct SDRankGatherParams {
+    int64_t n_tokens;
+    int32_t rank;
+    int32_t count;
+    int32_t axis;
+    int32_t reserved;
+};
+
+ggml_ext_op_t sd_ggml_rank_gather_op();
+bool sd_ggml_rank_gather_describe(const ggml_tensor* node, SDRankGatherParams* params);
+
 ggml_ext_op_t sd_ggml_vae_frame_norm_op();
 bool sd_ggml_vae_frame_norm_describe(const ggml_tensor* node, SDVAEFrameNormParams* params);
 

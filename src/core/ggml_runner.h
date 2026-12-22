@@ -83,6 +83,10 @@ struct GGMLRunnerContext {
     float linear_scale                                               = 0.f;
     float conv_scale                                                 = 0.f;
     float attn_scale                                                 = 0.f;
+    // Rank split (core/rank_split.h): > 0 while building self-attention whose keys and values are this rank's part of
+    // that many tokens; ggml_ext_attention_ext then swaps them, already in their final fp16 form.
+    int64_t rank_kv_tokens                                           = 0;
+    int64_t rank_tokens                                              = 0;  // the split sequence's length, for blocks that set the above
     bool conv2d_direct_enabled                                       = false;
     bool conv3d_direct_enabled                                       = false;
     bool circular_x_enabled                                          = false;

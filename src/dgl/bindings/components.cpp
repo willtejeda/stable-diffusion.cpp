@@ -1,3 +1,8 @@
+#include "core/rank_split.h"
+
+#include <cstdio>
+#include <cstdlib>
+
 #include "dgl/bindings/components.h"
 
 #include <climits>
@@ -185,6 +190,13 @@ namespace sd::dgl {
         const bool fp32 = get_string(args, "dtype") == "f32";
         sd::Tensor<uint8_t> packed;
         auto output = ops::decode_vae(engine, float_tensor(args, "latent"), vae_options(args), fp32 ? nullptr : &packed);
+        if (sd_rank_info().rank != 0 && std::getenv("SD_RANK_STAY") == nullptr) {
+            // Both ranks sampled the same latent and shared the tiles; the first one has the pixels and writes the file.
+            // SD_RANK_STAY=1 (a server that takes the next clip too): carry on, and let the caller ignore this rank's file.
+            LOG_INFO("rank %d: done", sd_rank_info().rank);
+            std::fflush(nullptr);
+            std::_Exit(0);
+        }
         if (!packed.empty())
             return Value::object(make_tensor(std::move(packed)));
         return fp32 ? tensor_value(std::move(output)) : image_to_u8(output);

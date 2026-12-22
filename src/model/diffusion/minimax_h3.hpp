@@ -12,6 +12,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "core/rank_split.h"
 #include "core/ggml_tensor_utils.h"
 
 #include "core/ggml_graph_cut.h"
@@ -1136,6 +1137,27 @@ namespace MiniMaxH3 {
                 pe               = sd_seq_split(ctx->ggml_ctx, ctx->backend, pe, tokens);
                 modulation_index = sd_seq_split(ctx->ggml_ctx, ctx->backend, modulation_index, tokens);
             }
+            // Rank split: from here to the final layer this process carries only its own tokens.
+            const auto& ranks          = sd_rank_info();
+            const int64_t rank_tokens  = ranks.active() ? h->ne[1] : 0;
+            auto block_segments        = segments;
+            if (rank_tokens > 0) {
+                GGML_ASSERT(h->ne[2] == 1 && h->ne[3] == 1 && token_indices == nullptr && modulation_index == nullptr);
+                const int64_t begin = ranks.begin(rank_tokens, ranks.rank), end = ranks.begin(rank_tokens, ranks.rank + 1);
+                h  = sd_rank_rows(ctx->ggml_ctx, h, rank_tokens);
+                pe = sd_rank_rows(ctx->ggml_ctx, pe, rank_tokens);
+                if (modulation_indices) {
+                    modulation_indices = sd_rank_rows(ctx->ggml_ctx, modulation_indices, rank_tokens);
+                }
+                block_segments.clear();
+                for (const auto& s : segments) {
+                    const int64_t a = std::max(s.start, begin), b = std::min(s.end, end);
+                    if (a < b) {
+                        block_segments.push_back({a - begin, b - begin, s.modulation_row});
+                    }
+                }
+                ctx->rank_kv_tokens = rank_tokens;
+            }
             if (modulation_indices) {
                 modulation_indices = ggml_cont(ctx->ggml_ctx, modulation_indices);
                 sd::ggml_graph_cut::mark_graph_cut(modulation_indices, "minimax_h3.prelude", "modulation_indices");
@@ -1144,12 +1166,17 @@ namespace MiniMaxH3 {
                 const auto name = "blocks." + std::to_string(i);
                 auto block      = std::dynamic_pointer_cast<TransformerBlock>(blocks[name]);
                 const auto cut  = "minimax_h3." + name;
-                h               = block->forward(ctx, h, t_emb, segments, pe, token_indices, tile_rows, video_segment.start,
+                h               = block->forward(ctx, h, t_emb, block_segments, pe, token_indices, tile_rows, video_segment.start,
                                                  cut, modulation_index, k_pe, modulation_indices);
                 sd::ggml_graph_cut::mark_graph_cut(h, cut, "hidden_states");
             }
             if (modulation_index != nullptr) {
                 h = sd_seq_gather(ctx->ggml_ctx, ctx->backend, h);
+            }
+            if (rank_tokens > 0) {
+                ctx->rank_kv_tokens = 0;
+                h                   = sd_rank_gather(ctx->ggml_ctx, h, rank_tokens);
+                sd::ggml_graph_cut::mark_graph_cut(h, "minimax_h3.rank_gather", "hidden_states");
             }
 
             auto final_layer = std::dynamic_pointer_cast<FinalLayer>(blocks["final_layer"]);
@@ -1743,7 +1770,7 @@ namespace MiniMaxH3 {
                 return restore_trailing_singleton_dims(GGMLRunner::compute([&] { return get_graph(0); }, n_threads, false),
                                                        params.x->dim());
             };
-            if (sd_backend_is_sequence_split(runtime_backend) || !can_segment_graph() ||
+            if (sd_rank_info().active() || sd_backend_is_sequence_split(runtime_backend) || !can_segment_graph() ||
                 (attn_type != SDAttentionType::FLASH && attn_type != SDAttentionType::SOL && attn_type != SDAttentionType::SPARK)) {
                 return whole_graph();
             }

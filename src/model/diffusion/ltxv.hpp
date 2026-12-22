@@ -8,6 +8,7 @@
 #include <tuple>
 #include <unordered_set>
 
+#include "core/rank_split.h"
 #include "core/pe_cache.h"
 #include "model/common/ltx.hpp"
 #include "model/diffusion/model.hpp"
@@ -962,18 +963,27 @@ namespace LTXV {
             // --split-mode diffusion=seq: from here to proj_out each card carries its share of the video tokens, with
             // the per-token inputs (RoPE tables, per-token timesteps) split the same way; audio and text stay whole.
             const int64_t n_video_tokens = vx->ne[1];
-            const bool seq_split         = sd_backend_is_sequence_split(ctx->backend);
+            // A rank split (core/rank_split.h) does the same between two processes.
+            const bool ranks             = sd_rank_info().active();
+            const bool seq_split         = ranks || sd_backend_is_sequence_split(ctx->backend);
+            auto own_tokens              = [&](ggml_tensor* t) {
+                if (!ranks)
+                    return sd_seq_split(ctx->ggml_ctx, ctx->backend, t, n_video_tokens);
+                // a copy, not a view: these become graph cut outputs
+                return t != nullptr ? ggml_cont(ctx->ggml_ctx, sd_rank_rows(ctx->ggml_ctx, t, n_video_tokens)) : t;
+            };
             if (seq_split) {
                 GGML_ASSERT(vx->ne[2] == 1 && vx->ne[3] == 1);  // one video
-                vx         = sd_seq_split(ctx->ggml_ctx, ctx->backend, vx, n_video_tokens);
-                v_pe       = sd_seq_split(ctx->ggml_ctx, ctx->backend, v_pe, n_video_tokens);
-                v_cross_pe = sd_seq_split(ctx->ggml_ctx, ctx->backend, v_cross_pe, n_video_tokens);
+                vx               = own_tokens(vx);
+                v_pe             = own_tokens(v_pe);
+                v_cross_pe       = own_tokens(v_cross_pe);
+                ctx->rank_tokens = ranks ? n_video_tokens : 0;
             }
             ggml_tensor* token_index = timestep_index;
             if (token_index != nullptr) {
                 GGML_ASSERT(token_index->type == GGML_TYPE_I32 && token_index->ne[0] == n_video_tokens);
                 if (seq_split) {
-                    token_index = sd_seq_split(ctx->ggml_ctx, ctx->backend, token_index, n_video_tokens);
+                    token_index = own_tokens(token_index);
                 }
             }
             // values per video token ([..., tokens]) split like the tokens; one value for all tokens stays whole
@@ -981,7 +991,7 @@ namespace LTXV {
                 if (!seq_split || token_index != nullptr || t == nullptr || t->ne[1] != n_video_tokens || t->ne[2] != 1 || t->ne[3] != 1) {
                     return t;
                 }
-                return sd_seq_split(ctx->ggml_ctx, ctx->backend, t, n_video_tokens);
+                return own_tokens(t);
             };
             if (ax != nullptr && ggml_nelements(ax) > 0 && audio_time > 0) {
                 ax = patchify_audio(ctx, ax);
@@ -1129,7 +1139,8 @@ namespace LTXV {
             vx                 = norm_out->forward(ctx, vx);
             vx                 = LTXV::modulate(ctx, vx, v_shift_scale[0], v_shift_scale[1]);
             vx                 = proj_out->forward(ctx, vx);
-            vx                 = sd_seq_gather(ctx->ggml_ctx, ctx->backend, vx);  // all tokens again (128 channels: small)
+            vx                 = ranks ? sd_rank_gather(ctx->ggml_ctx, vx, n_video_tokens)
+                                       : sd_seq_gather(ctx->ggml_ctx, ctx->backend, vx);  // all tokens again (128 channels: small)
             vx                 = unpatchify_video(ctx, vx, width, height, frames);
 
             if (ax != nullptr && audio_time > 0) {

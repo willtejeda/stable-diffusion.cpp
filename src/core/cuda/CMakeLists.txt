@@ -2,7 +2,7 @@ cmake_policy(SET CMP0079 NEW)
 
 function(sd_cuda_sources VENDOR LANGUAGE)
     set(SOURCES)
-    set(OPERATORS rope int8 requantize i8_lora_merge w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm vae_tile registration)
+    set(OPERATORS rope int8 requantize i8_lora_merge w4 convrot affine modulate bf16 rms_affine vae_pad vae_frame_norm vae_tile rank_gather registration)
     if(NOT VENDOR STREQUAL "musa")
         list(APPEND OPERATORS swiglu_f16)
     endif()

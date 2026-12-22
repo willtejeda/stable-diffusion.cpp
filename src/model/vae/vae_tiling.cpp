@@ -1,3 +1,4 @@
+#include "core/rank_split.h"
 #include "model/vae/vae.hpp"
 #include "model_definition.h"
 
@@ -267,23 +268,55 @@ VAE::TileDecodeStatus VAE::decode_tiled_gpu(int n_threads,
                     get_desc().c_str(), ggml_backend_name(runtime_backend), count, chunks.tiles.size(), bytes / 1048576., packed ? "u8" : "f32");
     }
     const size_t window_count = windows ? windows->plan.tiles.size() : 1;
+    bool helpers_present      = true;
     for (size_t index = 0; index < window_count; ++index) {
         const int input_start = windows ? static_cast<int>(windows->plan.tiles[index].start) : 0;
         ggml_backend_tensor_memset(layout.canvas, 0, 0, ggml_nbytes(layout.canvas));
         int done = 0;
         if (!silent)
             report_tile_progress(0, count, 0.f);
-        for (const auto& y : ys) {
-            for (const auto& x : xs) {
-                const auto begin  = ggml_time_ms();
-                const auto status = decode_tile(x, y, input_start);
-                if (status != TileDecodeStatus::Success) {
-                    if (status == TileDecodeStatus::Fallback)
-                        LOG_VERBOSE("VAE GPU tile decode unavailable, retrying with host tiling");
-                    return status;
+        // Rank split: the ranks take the tiles in turn, each onto its own canvas; rank 0 adds them up.
+        const auto decode_share = [&](int share, int shares) {
+            int tile_index = 0;
+            for (const auto& y : ys) {
+                for (const auto& x : xs) {
+                    if (tile_index++ % shares != share)
+                        continue;
+                    const auto begin  = ggml_time_ms();
+                    const auto status = decode_tile(x, y, input_start);
+                    if (status != TileDecodeStatus::Success) {
+                        if (status == TileDecodeStatus::Fallback)
+                            LOG_VERBOSE("VAE GPU tile decode unavailable, retrying with host tiling");
+                        return status;
+                    }
+                    if (!silent)
+                        report_tile_progress(++done, count, (ggml_time_ms() - begin) / 1000.f);
                 }
-                if (!silent)
-                    report_tile_progress(++done, count, (ggml_time_ms() - begin) / 1000.f);
+            }
+            return TileDecodeStatus::Success;
+        };
+        const auto& ranks = sd_rank_info();
+        const bool shared = ranks.active() && helpers_present;
+        if (const auto status = decode_share(shared ? ranks.rank : 0, shared ? ranks.count : 1); status != TileDecodeStatus::Success)
+            return status;
+        if (shared) {
+            std::vector<float> pixels(ggml_nelements(layout.canvas));
+            ggml_backend_synchronize(runtime_backend);
+            ggml_backend_tensor_get(layout.canvas, pixels.data(), 0, ggml_nbytes(layout.canvas));
+            if (ranks.rank != 0) {
+                if (!sd_rank_send(pixels.data(), pixels.size() * sizeof(float)))
+                    return TileDecodeStatus::Failed;
+                continue;  // rank 0 finishes the window
+            }
+            const auto own = pixels;
+            if (sd_rank_receive_add(pixels.data(), pixels.size())) {
+                ggml_backend_tensor_set(layout.canvas, pixels.data(), 0, ggml_nbytes(layout.canvas));
+            } else {
+                LOG_WARN("the other rank left during the decode: rank 0 decodes its tiles too");
+                helpers_present = false;
+                ggml_backend_tensor_set(layout.canvas, own.data(), 0, ggml_nbytes(layout.canvas));
+                if (const auto status = decode_share(1, ranks.count); status != TileDecodeStatus::Success)
+                    return status;
             }
         }
         const bool last        = index + 1 == window_count;
