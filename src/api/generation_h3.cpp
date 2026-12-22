@@ -24,7 +24,8 @@ namespace sd::api {
         if (!references && first.empty() && last.empty())
             return;
         auto& prepare = request.fields["references"];
-        std::vector<std::string> visuals, sounds, presentation, blocks, keys;
+        std::vector<std::string> visuals, sounds, presentation, blocks, keys, hires_visuals;
+        const bool hires = request.image.hires.enabled && text(request.image.hires.upscaler) != "none";
         const auto encode_visual = [&](const std::string& pixels, const nlohmann::json& options = nlohmann::json::object()) {
             const auto name = "h3_visual_" + std::to_string(visuals.size());
             nlohmann::json parameters{{"name", name}, {"pixels", pixels}, {"encode_audio", false}, {"resize_video", false}, {"resize_image", false}};
@@ -48,6 +49,13 @@ namespace sd::api {
                 encode_visual(pixels);
                 key_images.push_back(pixels + "[:, :, 0]");
                 keys.push_back(index);
+                if (hires) {
+                    // The second stage has its own canvas, so the keyframe is encoded again at that size.
+                    const auto name = "hires_visual_" + std::to_string(hires_visuals.size());
+                    request.fields["hires_references"] += "    " + name + "_pixels = tensor::unsqueeze(image::to_f32(fit_keyframe(" + (index == "0" ? "first_frame" : "last_frame") + ", hires_target_width, hires_target_height), channels = 3), axis = 2)\n" +
+                                                          request.render("video_reference", {{"name", name}, {"pixels", name + "_pixels"}, {"encode_audio", false}, {"resize_video", false}, {"resize_image", false}});
+                    hires_visuals.push_back(name);
+                }
             }
             request.fields["prompt_options"] += ", media = " + expression_list(key_images);
             request.fields["negative_prompt_options"] += ", media = " + expression_list(key_images);
@@ -107,6 +115,12 @@ namespace sd::api {
             options += ", reference_blocks = " + expression_list(blocks);
         if (!keys.empty())
             options += ", keyframe_indices = " + expression_list(keys);
+        if (!hires_visuals.empty()) {
+            const auto hires_options                           = ", ref_latents = " + expression_list(hires_visuals) + ", keyframe_indices = " + expression_list(keys);
+            request.flags["hires_keyframes"]                   = true;
+            request.fields["hires_predictor_options"]          = request.fields.at("predictor_options") + hires_options;
+            request.fields["hires_negative_predictor_options"] = request.fields.at("negative_predictor_options") + hires_options;
+        }
         request.fields["predictor_options"] += options;
         request.fields["negative_predictor_options"] += options;
         if (!presentation.empty()) {

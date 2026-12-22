@@ -570,9 +570,9 @@ Notes for this mode:
 - `--hires-sigmas` can replace `--hires-denoising-strength` when the second
   stage should resume from an explicit sigma schedule, which is how most
   two-stage H3 workflows split the sampler.
-- Keyframe conditioning (`--init-img` / `--end-img`) is not available together
-  with hires yet: those latents are encoded at the first stage resolution and
-  would have to be re-encoded for the hires canvas. Use T2VA or Ref2VA.
+- Keyframe conditioning (`--init-img` / `--end-img`) works with hires: each
+  keyframe is encoded a second time at the hires size for the second stage.
+  Pass the picture at the hires size, so that this stage sees its full detail.
 - The second stage runs at the larger latent, so it is the memory-hungry half;
   combine it with quantization, `--vae-tiling` and `--offload-to-cpu` on
   small cards.

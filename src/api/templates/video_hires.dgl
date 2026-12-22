@@ -59,6 +59,12 @@
 {% else %}
     hires_audio_shape = audio_shape
     hires_base = pack_av(hires_video, hires_original_audio, audio_scale = audio_scale)
+{% if flags.hires_keyframes %}
+{{hires_references}}
+    hires_pos = predictor(model, positive{{hires_predictor_options}})
+    hires_neg = predictor(model, negative{{hires_negative_predictor_options}})
+    hires_guided = {{guidance_function}}(hires_pos, hires_neg, scale = cfg_scale{{guidance_options}})
+{% endif %}
 {% endif %}
 {% if flags.hires_custom_sigmas %}
     hires_sigmas = tensor::vector(hires_custom_sigmas, dtype = "f32")

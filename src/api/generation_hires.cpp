@@ -81,7 +81,7 @@ namespace sd::api {
         if (request.video) {
             request.fields["output_video_frames"]      = "hires_video_shape[2]";
             request.fields["output_audio_shape"]       = "hires_audio_shape";
-            request.fields["hires_schedule_predictor"] = ltx ? "hires_guided" : "guided";
+            request.fields["hires_schedule_predictor"] = ltx || request.flags.value("hires_keyframes", false) ? "hires_guided" : "guided";
             request.fields["hires_positions_option"]   = request.flags.at("last").get<bool>() ? ", video_positions = hires_positions" : "";
             if (ltx && request.flags.at("conditioned").get<bool>())
                 request.fields["hires_sample_options"] += ", base = hires_base, denoise_mask = hires_packed_mask, mask_input = true";
