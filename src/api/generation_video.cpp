@@ -37,6 +37,20 @@ namespace sd::api {
         predictor_option(request, ", audio_embedding = audio_embedding");
     }
 
+    /** A recorded voice (or any sound) for LTX: it stays as it is in both stages and the picture is drawn to it. */
+    static void ltx_driving_audio(GenerationTemplate& request) {
+        const auto tracks = bound_audios(request.options, "ref_audios");
+        if (tracks.empty())
+            return;
+        if (tracks.size() > 1)
+            throw dgl::Error(SD_STATUS_INVALID_ARGUMENT, "LTX accepts one driving audio track");
+        if (!request.flags.at("decode_audio").get<bool>())
+            throw dgl::Error(SD_STATUS_LOAD_FAILED, "LTX driving audio requires audio VAE weights");
+        bind_tensor(request.program, "driving_audio", tracks[0].data);
+        request.values["sample_rate"]   = tracks[0].sample_rate;
+        request.flags["driving_audio"]  = true;
+    }
+
     static void audiovisual(GenerationTemplate& request) {
         const bool h3        = sd_version_is_minimax_h3(request.definition.version);
         const auto& settings = request.context.model.config.context;
@@ -105,12 +119,12 @@ namespace sd::api {
         const bool h3        = version == VERSION_MINIMAX_H3;
         if (!h3 && !bound_videos(request.options, "ref_videos").empty())
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "reference videos require MiniMax-H3");
-        if (!h3 && !s2v && !bound_audios(request.options, "ref_audios").empty())
-            throw dgl::Error(SD_STATUS_UNSUPPORTED, "reference audio requires MiniMax-H3 or Wan2.2 S2V");
+        if (!h3 && !s2v && !ltx && !bound_audios(request.options, "ref_audios").empty())
+            throw dgl::Error(SD_STATUS_UNSUPPORTED, "reference audio requires MiniMax-H3, LTX or Wan2.2 S2V");
         if (s2v && last)
             throw dgl::Error(SD_STATUS_UNSUPPORTED, "Wan2.2 S2V does not support an end image");
         const bool image_condition = !vace && !s2v && request.context.model.wan_image_condition;
-        request.flags              = {{"first", first}, {"last", last}, {"conditioned", first || last}, {"vace", vace}, {"vace_reference", vace && first}, {"s2v_reference", s2v && first}, {"driving_audio", false}, {"image_condition", image_condition}, {"vision", image_condition && request.context.model.wan_vision_condition}, {"end_vision", request.context.model.wan_end_vision}, {"frozen", frozen}, {"hunyuan", sd_version_is_hunyuan_video(version) && (first || last)}, {"controls", false}, {"dual", false}, {"hires_keyframes", false}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
+        request.flags              = {{"first", first}, {"last", last}, {"conditioned", first || last}, {"vace", vace}, {"vace_reference", vace && first}, {"s2v_reference", s2v && first}, {"driving_audio", false}, {"image_condition", image_condition}, {"vision", image_condition && request.context.model.wan_vision_condition}, {"end_vision", request.context.model.wan_end_vision}, {"frozen", frozen}, {"hunyuan", sd_version_is_hunyuan_video(version) && (first || last)}, {"controls", false}, {"dual", false}, {"hires_keyframes", false}, {"masked", false}, {"custom_sigmas", request.image.sample_params.custom_sigmas_count > 0}};
         request.fields["entry"]    = ltx ? "video_ltx" : h3 ? "video_h3"
                                                             : "video_wan";
         if (image_condition || request.flags.at("hunyuan").get<bool>())
@@ -141,8 +155,13 @@ namespace sd::api {
         }
         if (ltx || h3) {
             audiovisual(request);
-            if (ltx && (first || last)) {
-                request.values["strength"] = request.image.strength;
+            if (ltx)
+                ltx_driving_audio(request);
+            const bool driven       = ltx && request.flags.at("driving_audio").get<bool>();
+            request.flags["masked"] = first || last || driven;
+            if (ltx && request.flags.at("masked").get<bool>()) {
+                if (first || last)
+                    request.values["strength"] = request.image.strength;
                 request.fields["sample_options"] += ", base = base, denoise_mask = packed_mask, mask_input = true";
                 if (last)
                     predictor_option(request, ", video_positions = positions");

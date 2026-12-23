@@ -64,7 +64,10 @@ namespace sd::api {
             const auto name = "h3_image_" + std::to_string(i);
             bind_tensor(request.program, name, images[i]);
             const int source_width = int(sd_tensor_dim(images[i], 1)), source_height = int(sd_tensor_dim(images[i], 2));
-            const double scale = std::min(1.0, std::sqrt(double(request.values.at("width").get<int>()) * request.values.at("height").get<int>() / (double(source_width) * source_height)));
+            // A reference is looked at, not drawn over: its size does not have to follow the canvas. With a second stage the canvas here is the half-size
+            // one, and a product picture shrunk to about 480 px loses its lettering. The makers use a short edge of 1024 at 480p (2048 at 768p); never enlarge.
+            const double canvas = std::sqrt(double(request.values.at("width").get<int>()) * request.values.at("height").get<int>() / (double(source_width) * source_height));
+            const double scale  = std::min(1.0, std::max(canvas, 1024.0 / std::min(source_width, source_height)));
             const int width = std::max(32, int(std::round(source_width * scale / 32)) * 32), height = std::max(32, int(std::round(source_height * scale / 32)) * 32);
             blocks.push_back(literal({{"kind", "image"}, {"video", visuals.size()}}));
             encode_visual(name + "_pixels", {{"resize_image", true}, {"source", name}, {"width", width}, {"height", height}});

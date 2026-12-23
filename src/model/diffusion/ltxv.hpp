@@ -1,6 +1,7 @@
 #ifndef __SD_MODEL_DIFFUSION_LTXV_HPP__
 #define __SD_MODEL_DIFFUSION_LTXV_HPP__
 
+#include <algorithm>
 #include <cinttypes>
 #include <fstream>
 #include <functional>
@@ -932,6 +933,7 @@ namespace LTXV {
                                                       ggml_tensor* timestep,
                                                       ggml_tensor* audio_timestep,
                                                       ggml_tensor* global_timestep,
+                                                      ggml_tensor* audio_global_timestep,
                                                       ggml_tensor* context,
                                                       ggml_tensor* v_pe,
                                                       ggml_tensor* a_pe,
@@ -1018,13 +1020,18 @@ namespace LTXV {
             auto prompt_timestep_scaled        = global_timestep != nullptr
                                                      ? ggml_ext_scale(ctx, global_timestep, config.timestep_scale_multiplier)
                                                      : a_timestep_scaled;
+            // A sound track that is finished (every token kept clean) counts as noise level 0 for the whole audio stream, as in Lightricks' frozen modality.
+            // With the video's level the gate below takes the voice for noise while the picture takes shape, and the mouth does not follow it.
+            auto audio_prompt_timestep_scaled  = audio_global_timestep != nullptr
+                                                     ? ggml_ext_scale(ctx, audio_global_timestep, config.timestep_scale_multiplier)
+                                                     : prompt_timestep_scaled;
             ggml_tensor* v_prompt_timestep_mod = nullptr;
             ggml_tensor* a_prompt_timestep_mod = nullptr;
             if (config.cross_attention_adaln) {
                 auto prompt_adaln_single       = std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["prompt_adaln_single"]);
                 auto audio_prompt_adaln_single = std::dynamic_pointer_cast<AdaLayerNormSingle>(blocks["audio_prompt_adaln_single"]);
                 v_prompt_timestep_mod          = prompt_adaln_single->forward(ctx, prompt_timestep_scaled).first;
-                a_prompt_timestep_mod          = audio_prompt_adaln_single->forward(ctx, prompt_timestep_scaled).first;
+                a_prompt_timestep_mod          = audio_prompt_adaln_single->forward(ctx, audio_prompt_timestep_scaled).first;
             }
 
             // With audio conditioning, scale/shift follows each stream's tokens. Both gates use the shared sampling timestep.
@@ -1034,7 +1041,9 @@ namespace LTXV {
             auto av_ca_global_timestep = global_timestep != nullptr ? ggml_ext_scale(ctx, prompt_timestep_scaled, av_ca_factor) : nullptr;
             // Scale/shift AdaLNs follow each stream's own (per-token) scaled timesteps, like every other AdaLN.
             // Gates take the other stream's sigma * timestep_scale_multiplier * av_ca_factor (reference: transformer_args.py).
-            ggml_tensor* av_ca_a2v_gate_input = av_ca_global_timestep;
+            ggml_tensor* av_ca_a2v_gate_input = av_ca_global_timestep != nullptr && audio_global_timestep != nullptr
+                                                    ? ggml_ext_scale(ctx, audio_prompt_timestep_scaled, av_ca_factor)
+                                                    : av_ca_global_timestep;
             ggml_tensor* av_ca_v2a_gate_input = av_ca_global_timestep;
             if (av_ca_global_timestep == nullptr) {
                 const float gate_scale = config.timestep_scale_multiplier * av_ca_factor;
@@ -1304,7 +1313,8 @@ namespace LTXV {
                                  float frame_rate                                = 24.f,
                                  const sd::Tensor<float>& video_positions_tensor = {},
                                  const sd::Tensor<float>& audio_context_tensor   = {},
-                                 const sd::Tensor<float>& global_timestep_tensor = {}) {
+                                 const sd::Tensor<float>& global_timestep_tensor = {},
+                                 const sd::Tensor<float>& audio_global_tensor    = {}) {
             auto split_inputs = split_av_latents(x_tensor, audio_length);
             vx_input_cache    = split_inputs.first;
             if (!audio_x_tensor.empty()) {
@@ -1358,6 +1368,7 @@ namespace LTXV {
             }
             ggml_tensor* a_timestep      = make_optional_input(audio_timesteps_tensor);
             ggml_tensor* global_timestep = make_optional_input(global_timestep_tensor);
+            ggml_tensor* audio_global    = make_optional_input(audio_global_tensor);
             ggml_tensor* context         = make_optional_input(context_tensor);
             ggml_tensor* audio_context   = make_optional_input(audio_context_tensor);
 
@@ -1485,6 +1496,7 @@ namespace LTXV {
                                             timesteps,
                                             a_timestep,
                                             global_timestep,
+                                            audio_global,
                                             context,
                                             video_pe,
                                             audio_pe,
@@ -1514,8 +1526,11 @@ namespace LTXV {
                                                     : sd::Tensor<float>{};
             const auto& audio_token_timesteps = masked_audio_timesteps.empty() ? audio_timesteps : masked_audio_timesteps;
             const auto& global_timestep       = masked_audio_timesteps.empty() ? empty : audio_timesteps;
+            const bool audio_finished         = !masked_audio_timesteps.empty() &&
+                                        std::all_of(masked_audio_timesteps.data(), masked_audio_timesteps.data() + masked_audio_timesteps.numel(), [](float t) { return t == 0.f; });
+            const auto audio_global = audio_finished ? sd::Tensor<float>::from_vector(std::vector<float>{0.f}) : sd::Tensor<float>{};
             auto get_graph                    = [&]() -> ggml_cgraph* {
-                return build_graph(x, timesteps, context, audio_x, audio_token_timesteps, audio_length, frame_rate, video_positions, audio_context, global_timestep);
+                return build_graph(x, timesteps, context, audio_x, audio_token_timesteps, audio_length, frame_rate, video_positions, audio_context, global_timestep, audio_global);
             };
             auto out = restore_trailing_singleton_dims(GGMLRunner::compute(get_graph, n_threads, false), x.dim());
             if (out.empty() && device_pe_key_ && last_compute_status() == GGML_STATUS_ALLOC_FAILED) {

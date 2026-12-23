@@ -46,16 +46,30 @@ fn main({{inputs}}) {
 {% if flags.decode_audio %}
     audio_vae = load_audio_vae(audio_vae_path{{audio_vae_options}})
     audio_shape = audio_latent_shape(audio_vae, frames = frames, fps = fps)
+{% if flags.driving_audio %}
+    speech = audio_vae_encode(audio_vae, driving_audio, sample_rate = sample_rate)
+    speech_length = math::min(tensor::shape(speech)[1], audio_shape[1])
+    audio_base = tensor::pad(speech[:, :speech_length], [0, 0, 0, audio_shape[1] - speech_length])
+{% endif %}
 {% else %}
     audio_shape = empty_audio_shape
 {% endif %}
+{% if flags.driving_audio %}
+{% else %}
+    audio_base = tensor::zeros(audio_shape)
+{% endif %}
+{% if flags.masked %}
 {% if flags.conditioned %}
-    base = pack_av(video_conditioned, tensor::zeros(audio_shape), audio_scale = audio_scale)
+{% else %}
+    video_conditioned = video_base
+    mask_conditioned = tensor::full([video_shape[0], video_shape[1], video_shape[2], 1, 1], 1)
+{% endif %}
+    base = pack_av(video_conditioned, audio_base, audio_scale = audio_scale)
     packed_shape = tensor::shape(base)
     full_video_mask = tensor::broadcast_to(mask_conditioned, tensor::shape(video_conditioned))
-    packed_mask = tensor::concat([full_video_mask, tensor::full([packed_shape[0], packed_shape[1], packed_shape[2], packed_shape[3] - video_shape[3], 1], 1)], axis = 3)
+    packed_mask = tensor::concat([full_video_mask, tensor::full([packed_shape[0], packed_shape[1], packed_shape[2], packed_shape[3] - video_shape[3], 1], {% if flags.driving_audio %}0{% else %}1{% endif %})], axis = 3)
 {% else %}
-    base = pack_av(video_base, tensor::zeros(audio_shape), audio_scale = audio_scale)
+    base = pack_av(video_base, audio_base, audio_scale = audio_scale)
 {% endif %}
     positive_text = encode_prompt(text, prompt, width = width, height = height{{prompt_options}})
 {% if flags.encode_negative %}
